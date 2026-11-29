@@ -79,6 +79,7 @@ class ChangedPathsTests(unittest.TestCase):
         self.assertNotEqual(proc.returncode, 0, proc.stdout + proc.stderr)
         self.assertIn("could not list the PR's files", proc.stdout + proc.stderr)
         self.assertNotIn("skip=false", output)
+        self.assertIn("skip=true", output.splitlines())   # also stops the steps that run with always()
 
 
 if __name__ == "__main__":

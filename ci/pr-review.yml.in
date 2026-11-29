@@ -209,7 +209,7 @@ jobs:
             # (never-approve-paths) or the caller workflow elsewhere is still matched. Fail closed: if the list cannot
             # be read, stop here, so nothing downstream can approve.
             gh api "repos/$GITHUB_REPOSITORY/pulls/$PR_NUMBER/files" --paginate --jq '.[].previous_filename // empty' > "$RUNNER_TEMP/renamed.txt" \
-              || { echo "::error title=Changed files unknown::could not list the PR's files, so the protected-path check cannot run; not approving"; exit 1; }
+              || { echo "::error title=Changed files unknown::could not list the PR's files, so the protected-path check cannot run; not approving"; echo "skip=true" >> "$GITHUB_OUTPUT"; exit 1; }
             cat "$RUNNER_TEMP/renamed.txt" >> "$RUNNER_TEMP/changed.txt"
             if grep -qxF "$CALLER" "$RUNNER_TEMP/changed.txt"; then skip="this PR edits the review workflow"; fi
           fi
