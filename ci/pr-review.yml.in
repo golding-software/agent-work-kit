@@ -205,6 +205,12 @@ jobs:
           if [ -z "$skip" ] && [ "$AUTHOR_TYPE" = Bot ]; then skip="opened by a bot"; fi
           if [ -z "$skip" ]; then
             gh pr diff "$PR_NUMBER" --repo "$GITHUB_REPOSITORY" --name-only > "$RUNNER_TEMP/changed.txt"
+            # --name-only lists only a renamed file's new path. Add the old path too, so moving a protected file
+            # (never-approve-paths) or the caller workflow elsewhere is still matched. Fail closed: if the list cannot
+            # be read, stop here, so nothing downstream can approve.
+            gh api "repos/$GITHUB_REPOSITORY/pulls/$PR_NUMBER/files" --paginate --jq '.[].previous_filename // empty' > "$RUNNER_TEMP/renamed.txt" \
+              || { echo "::error title=Changed files unknown::could not list the PR's files, so the protected-path check cannot run; not approving"; exit 1; }
+            cat "$RUNNER_TEMP/renamed.txt" >> "$RUNNER_TEMP/changed.txt"
             if grep -qxF "$CALLER" "$RUNNER_TEMP/changed.txt"; then skip="this PR edits the review workflow"; fi
           fi
           if [ -z "$skip" ] && [ "$EVENT_ACTION" = synchronize ] && [ "${TRIVIAL:-0}" -gt 0 ] && [ -n "$BEFORE_SHA" ] && [[ ",$LABELS," != *",review:full,"* ]]; then
