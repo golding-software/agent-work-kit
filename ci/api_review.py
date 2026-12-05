@@ -29,15 +29,16 @@ Standard library only, except `anthropic`, which is imported when a review runs.
 import argparse, json, os, re, subprocess, sys
 from pathlib import Path
 
-MODELS = {"haiku": "claude-haiku-5-5", "sonnet": "claude-sonnet-5-5", "opus": "claude-opus-5-5"}
-# USD per million tokens: input, output; a model with a long-prompt tier adds (threshold, input, output).
-# Cache reads cost 0.1x the input price, cache writes (5-minute TTL) 1.25x.
+MODELS = {"haiku": "claude-haiku-5-5", "sonnet": "claude-sonnet-5-5", "opus": "claude-opus-5-5", "fable": "claude-fable-5-2"}
+# USD per million tokens: input, output, cache read; a model with a long-prompt tier adds (threshold, input, output, cache read).
+# Cache writes (5-minute TTL) cost 1.25x the input price. Cache reads differ per model (0.025x to 0.1x), so each has its own.
 PRICES = {
-    "claude-haiku-5-5": (0.10, 0.50, (100_000, 0.50, 2.50)),
-    "claude-sonnet-5-5": (2.0, 10.0, None),
-    "claude-opus-5-5": (4.0, 20.0, None),
+    "claude-fable-5-2": (8.0, 40.0, 0.20, None),
+    "claude-haiku-5-5": (0.10, 0.50, 0.01, (100_000, 0.50, 2.50, 0.05)),
+    "claude-sonnet-5-5": (2.0, 10.0, 0.10, None),
+    "claude-opus-5-5": (4.0, 20.0, 0.20, None),
 }
-UNKNOWN_PRICE = (10.0, 50.0, None)   # a model missing from the table is budgeted at the top tier
+UNKNOWN_PRICE = (10.0, 50.0, 1.0, None)   # a model missing from the table is budgeted at the top tier (cache reads at 0.1x, as before)
 MAX_TOKENS = 32_000
 GRACE_CALLS = 2                       # calls allowed after the turn limit, for the final answer only
 DIFF_INLINE_CHARS = 400_000           # a longer diff is read with read_diff
@@ -393,12 +394,12 @@ def resolve_model(name):
 
 
 def call_cost(model, usage):
-    i, o, long_tier = PRICES.get(model, UNKNOWN_PRICE)
+    i, o, rd_price, long_tier = PRICES.get(model, UNKNOWN_PRICE)
     get = lambda k: int(getattr(usage, k, 0) or 0)
     inp, out, rd, wr = get("input_tokens"), get("output_tokens"), get("cache_read_input_tokens"), get("cache_creation_input_tokens")
     if long_tier and inp + rd + wr > long_tier[0]:
-        i, o = long_tier[1], long_tier[2]
-    return (inp * i + out * o + rd * i * 0.1 + wr * i * 1.25) / 1_000_000
+        i, o, rd_price = long_tier[1], long_tier[2], long_tier[3]
+    return (inp * i + out * o + rd * rd_price + wr * i * 1.25) / 1_000_000
 
 
 class Tally:

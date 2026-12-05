@@ -178,12 +178,20 @@ class DiffTests(unittest.TestCase):
 class CostTests(unittest.TestCase):
     def test_prices(self):
         self.assertAlmostEqual(ar.call_cost("claude-sonnet-5-5", usage(1_000_000, 100_000)), 2 + 1)
-        self.assertAlmostEqual(ar.call_cost("claude-sonnet-5-5", usage(0, 0, rd=1_000_000, wr=1_000_000)), 0.2 + 2.5)
+        self.assertAlmostEqual(ar.call_cost("claude-sonnet-5-5", usage(0, 0, rd=1_000_000, wr=1_000_000)), 0.10 + 2.5)
         self.assertAlmostEqual(ar.call_cost("claude-haiku-5-5", usage(50_000, 10_000)), 0.005 + 0.005)
         # over 100K prompt tokens (input + cache), the whole call is billed at Haiku's long-prompt price
         self.assertAlmostEqual(ar.call_cost("claude-haiku-5-5", usage(10_000, 10_000, rd=95_000)), (10_000 * 0.5 + 10_000 * 2.5 + 95_000 * 0.05) / 1e6)
         self.assertEqual(ar.resolve_model("sonnet"), "claude-sonnet-5-5")
         self.assertEqual(ar.resolve_model("claude-opus-5-5"), "claude-opus-5-5")
+
+    def test_fable_and_unknown_prices(self):
+        # Fable 5.2: $8 in, $40 out, cache read $0.20 (0.025x, not 0.1x), cache write 1.25x input
+        self.assertEqual(ar.resolve_model("fable"), "claude-fable-5-2")
+        self.assertAlmostEqual(ar.call_cost("claude-fable-5-2", usage(1_000_000, 100_000, rd=1_000_000, wr=1_000_000)), 8 + 4 + 0.20 + 10)
+        self.assertAlmostEqual(ar.call_cost("claude-opus-5-5", usage(0, 0, rd=1_000_000)), 0.20)
+        # a model missing from the table is budgeted at UNKNOWN_PRICE: 10 in, 50 out, cache read 1.0
+        self.assertAlmostEqual(ar.call_cost("claude-unknown-9-9", usage(1_000_000, 100_000, rd=1_000_000)), 10 + 5 + 1.0)
 
 
 class LoopTests(Base):

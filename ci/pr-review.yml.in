@@ -904,15 +904,16 @@ jobs:
           for f in "$RUNNER_TEMP"/transcripts/*.json; do
             [ -s "$f" ] || continue
             line=$(jq -r '
-              def price($m): if ($m|test("haiku-5-5")) then {i:0.10,o:0.50}
-                elif ($m|test("sonnet-5-5")) then {i:2,o:10}
-                elif ($m|test("opus-5-5")) then {i:4,o:20} else null end;
+              def price($m): if ($m|test("haiku-5-5")) then {i:0.10,o:0.50,c:0.01}
+                elif ($m|test("sonnet-5-5")) then {i:2,o:10,c:0.10}
+                elif ($m|test("opus-5-5")) then {i:4,o:20,c:0.20}
+                elif ($m|test("fable-5-2")) then {i:8,o:40,c:0.20} else null end;
               ([.[]? | select(.type=="result")] | last) as $r
               | if $r == null then empty else
                   ([($r.modelUsage // {}) | to_entries[] | . as $e | price($e.key) as $p
                     | if $p == null or ($e.value.priced == true) then ($e.value.costUSD // 0)
                       else (($e.value.inputTokens // 0) * $p.i + ($e.value.outputTokens // 0) * $p.o
-                            + ($e.value.cacheReadInputTokens // 0) * $p.i * 0.1
+                            + ($e.value.cacheReadInputTokens // 0) * $p.c
                             + ($e.value.cacheCreationInputTokens // 0) * $p.i * 1.25) / 1000000 end] | add // ($r.total_cost_usd // 0))
                   as $c | "\($c) \($r.num_turns // 0)" end' "$f" 2>/dev/null) || continue
             [ -n "$line" ] || continue
