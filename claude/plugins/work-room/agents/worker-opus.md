@@ -45,6 +45,10 @@ Every turn re-reads your whole context, so a long stint costs far more than two 
 
 ## Before reporting done
 
+- **A findings file the brief names is yours to write.** When the brief gives a path under `.claude/state/` for your
+  findings, write the full report there (create the folder if needed) and keep your final message to 10 lines or fewer:
+  the file's path, the verdict, anything blocking. Long output in the final message fills the orchestrator's context.
+
 **Run it**: exercise the behaviour the ticket describes; if you cannot, say so. Commit and push where
 the project rules allow. **Do not raise the PR** until the orchestrator has reviewed and said so.
 
