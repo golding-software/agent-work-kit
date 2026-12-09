@@ -52,6 +52,10 @@ Every turn re-reads your whole context, so a long stint costs far more than two 
 
 ## Report
 
+- **A findings file the brief names is yours to write.** When the brief gives a path under `.claude/state/` for your
+  findings, write the full report there (create the folder if needed) and keep your final message to 10 lines or fewer:
+  the file's path, the verdict, anything blocking. Long output in the final message fills the orchestrator's context.
+
 **Find out:** the answer first, then the evidence, then what you could not verify, then the next
 step you would take and how sure you are. **Change:** what is done, what you deliberately skipped,
 what will not survive scrutiny, and the exact commands to run it.

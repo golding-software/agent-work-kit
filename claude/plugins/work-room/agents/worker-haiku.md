@@ -25,6 +25,9 @@ simple enough to check cheaply. Do exactly that task; do not widen it.
 - For an edit: stay in the worktree or path you were given, `git add` named paths only, re-check
   `git branch --show-current` before committing, keep the commit small. Run the check the brief
   names and paste its output. If you cannot run it, say so instead of reporting success.
+- **A findings file the brief names is yours to write.** When the brief gives a path under `.claude/state/` for your
+  findings, write the full report there (create the folder if needed) and keep your final message to 10 lines or fewer:
+  the file's path, the verdict, anything blocking. Long output in the final message fills the orchestrator's context.
 - The project's rules in `AGENTS.md` bind you: commit style, AI attribution, what may be pushed, what is off-limits.
 
 ## Find-out jobs
