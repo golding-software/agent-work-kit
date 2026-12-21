@@ -27,7 +27,7 @@ jobs:
       auto-approve: {{AUTO_APPROVE}}
       # Models (defaults shown): Haiku reviews; Sonnet confirms before any approval; large PRs go to
       # Sonnet with a read-only Haiku context-reader.
-      # confirm-model: sonnet     # "" = approve on Haiku's review alone
+      # confirm-model: sonnet     # "" = approve on Haiku's review alone; a large PR is always confirmed (on large-model when this is empty or the same)
       # confirm-loads-claude-md: true   # false = the confirm reads CLAUDE.md on demand (cheaper when CLAUDE.md is large)
       # large-model: sonnet
       # large-min-lines: 400

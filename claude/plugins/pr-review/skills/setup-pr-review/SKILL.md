@@ -69,8 +69,10 @@ yourself. Give these as commands to run:
 
 ## How approval stays safe
 
-- Claude cannot approve. It returns a structured result `{verdict, blockers, majors}`; a plain
-  workflow step approves only when the verdict is `ready` with zero blockers and majors, the PR
+- Claude cannot approve. It returns a structured result `{verdict, blockers, majors, findings, complete}`; a plain
+  workflow step approves only when the verdict is `ready` with zero blockers and majors, every review that counts says
+  it is `complete` (it read the whole change; an unfinished review is never approved), a large PR was also confirmed
+  by a second review, the PR
   touches nothing under the never-approve paths (default `.github/`), and the head commit is still
   the one reviewed.
 - The PR title, body and branch reach a bash step through environment variables only; just the

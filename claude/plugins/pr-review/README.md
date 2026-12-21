@@ -23,8 +23,21 @@ repository's own `.github/pr-review/rubric.md` replaces the built-in rubric.
 posts the comments. Only when it would approve does `confirm-model` (Sonnet) review the PR again,
 silently, and the approval needs both; if Sonnet disagrees, its summary is posted instead. A PR of at
 least `large-min-lines` (400) or `large-min-files` (15) is reviewed by `large-model` (Sonnet) with a
-read-only `context-reader` subagent on `reader-model` (Haiku) for bulk reading. `max-budget-usd` caps
-each review's spend (default US$5).
+read-only `context-reader` subagent on `reader-model` (Haiku) for bulk reading. **A large PR is never
+approved on one review**: when `confirm-model` is empty or the same as `large-model`, the second review
+runs on `large-model` (an independent second pass); a second review that cannot run means no approval.
+`max-budget-usd` caps each review's spend (default US$5).
+
+**An unfinished review is never approved** (v1.3.0). Every review's result carries a required boolean
+`complete`: true only if the reviewer read the whole change (every changed file) and finished every step;
+false if it stopped early, could not read something, a delegated read did not come back, or it hit a limit.
+Approval needs `complete: true` from every review that counts (the first, and the second when it runs);
+missing, null or false means no approval, the summary comment says "PR review incomplete, not approved",
+and the commit is not recorded as reviewed, so the next push is reviewed in full. A result recovered
+after a turn-cap overshoot counts only if it says `complete: true`. On the `claude` engine the review runs
+with `CLAUDE_CODE_DISABLE_BACKGROUND_TASKS=1`, so subagents run in the foreground and the run cannot end
+before they report; the `api` engine also forces `complete` to false when its turn or budget limit cut the
+review short.
 
 **Cost controls** (caller settings). `effort` (default `medium`) and `max-turns` (default 30) bound each
 review; `trivial-push-lines` (default 0 = off) skips re-reviewing a push of fewer changed lines than that
@@ -85,8 +98,8 @@ anywhere, or GitHub issues the PR links or closes. Without one, or when a ticket
 check fails before any review runs (no cost) and the PR gets one comment saying what to add. A ticket
 too thin to review against is a major finding, which blocks approval: tickets come first, with detail.
 
-**Auto-approve** (on by default; `auto-approve: false` where a person must always approve): Claude returns `{verdict, blockers, majors}`; a plain workflow step
-approves only a `ready` verdict with no blocker or major findings, on the exact commit reviewed, and
+**Auto-approve** (on by default; `auto-approve: false` where a person must always approve): Claude returns `{verdict, blockers, majors, findings, complete}`; a plain workflow step
+approves only a `ready` verdict with no blocker or major findings from a review that says it is `complete`, on the exact commit reviewed, and
 never for changes under `.github/` (input `never-approve-paths`). Claude itself has no approve
 permission. Pair it with branch protection that dismisses stale approvals on new pushes.
 **One summary comment per PR**: the reviewer returns its summary in the result's `report`; the workflow posts it as a single comment (marker
