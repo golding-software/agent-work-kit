@@ -3,7 +3,8 @@
 The decision lives in bash inside the workflow's steps, so these tests take the `run:` block of the real step out of the
 generated file (no PyYAML needed) and run it with bash against a fake `gh`. What they pin down: a review that does not say
 it finished (`complete` is not the boolean true) never approves, a large PR is never approved on one review, and the normal
-tier is unchanged.
+tier is unchanged. Also: a large PR stays large on an incremental push, review state is read only from the bot's own
+comments, and the `if:` lines that guard thread resolution, approval and recording are what they must be.
 """
 import json, os, stat, subprocess, tempfile, unittest
 from pathlib import Path
@@ -12,10 +13,18 @@ WORKFLOW = Path(__file__).resolve().parents[2] / ".github" / "workflows" / "pr-r
 SHA = "a" * 40
 
 
-def step_block(text, step_id):
-    """The `run: |` script of the step with `id: <step_id>`, dedented."""
+def step_lines(text, name):
+    """The lines of the step called `name`, up to the next step."""
     lines = text.splitlines()
-    start = next(i for i, l in enumerate(lines) if l.strip() == f"id: {step_id}")
+    start = lines.index(f"      - name: {name}")
+    end = next((j for j in range(start + 1, len(lines)) if lines[j].startswith(("      - ", "      # "))), len(lines))
+    return lines[start:end]
+
+
+def step_block(text, step_id):
+    """The `run: |` script of the step with `id: <step_id>` (or, for a step without an id, with that name), dedented."""
+    lines = text.splitlines()
+    start = next(i for i, l in enumerate(lines) if l.strip() in (f"id: {step_id}", f"- name: {step_id}"))
     i = next(j for j in range(start, len(lines)) if lines[j].strip() == "run: |")
     body = []
     indent = None
@@ -29,6 +38,8 @@ def step_block(text, step_id):
 
 
 class Runner(unittest.TestCase):
+    SHELL = ["bash", "-e"]   # the default shell of a workflow step
+
     @classmethod
     def setUpClass(cls):
         cls.text = WORKFLOW.read_text()
@@ -55,9 +66,9 @@ class Runner(unittest.TestCase):
             f.write_text("")
         full = {"PATH": f"{self.bin}:{os.environ['PATH']}", "RUNNER_TEMP": str(self.dir), "GITHUB_OUTPUT": str(out),
                 "GITHUB_STEP_SUMMARY": str(summary), "GITHUB_REPOSITORY": "o/r", "GH_LOG": str(log), "HEAD_SHA": SHA, **env}
-        script = self.dir / f"{step_id}.sh"
+        script = self.dir / "step.sh"
         script.write_text(step_block(self.text, step_id))
-        p = subprocess.run(["bash", str(script)], env=full, capture_output=True, text=True)
+        p = subprocess.run([*self.SHELL, str(script)], env=full, capture_output=True, text=True)
         self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
         outputs = {}
         for line in out.read_text().splitlines():
@@ -91,6 +102,9 @@ class DecideTests(Runner):
                 self.assertEqual((o["would"], o["confirm"], o["complete"]), ("false", "false", "false"), (extra, tier))
 
     def test_garbage_result_never_approves(self):
+        # In the workflow (bash -e) a result that is not JSON makes the step exit non-zero: the job fails, nothing is
+        # approved. Run without -e here to check that the outputs would not approve either.
+        self.SHELL = ["bash"]
         for result in ("", "not json", "null"):
             o = self.decide(result)
             self.assertEqual((o["would"], o["confirm"]), ("false", "false"), result)
@@ -117,8 +131,10 @@ class DecideTests(Runner):
 
 
 class FinalTests(Runner):
-    def final(self, first, second="", confirmed_by=""):
+    def final(self, first, second="", confirmed_by="", confirm=None):
+        confirm = bool(confirmed_by) if confirm is None else confirm
         env = {"GH_TOKEN": "x", "PR_NUMBER": "7", "FIRST": first, "SECOND": second, "CONFIRMED_BY": confirmed_by,
+               "CONFIRM": "true" if confirm else "false",
                "ON_MINOR": "false", "MAXF": "-1", "NO_OPEN": "false", "MINOR_OK": "false", "SHADOW": "false"}
         return self.run_step("final", env)
 
@@ -145,6 +161,141 @@ class FinalTests(Runner):
     def test_first_review_must_be_complete_even_when_the_second_is(self):
         o, _, _ = self.final(review(), review(complete=True, summary="ok"), "sonnet")
         self.assertEqual(o.get("approve"), "false")
+
+
+    def test_required_second_review_decides_even_when_its_model_has_no_name(self):
+        first = review(complete=True)
+        o, _, log = self.final(first, "", "", confirm=True)
+        self.assertEqual((o.get("approve"), o.get("disagreed")), ("false", "true"))
+        self.assertIn("review incomplete, not approved", log)
+        o, _, _ = self.final(first, review(complete=True, verdict="changes_needed", blockers=1), "", confirm=True)
+        self.assertEqual((o.get("approve"), o.get("disagreed")), ("false", "true"))
+        o, _, _ = self.final(first, review(complete=True), "", confirm=True)
+        self.assertEqual((o.get("approve"), o.get("confirmed_by")), ("true", "model not named"))
+
+    def test_without_a_second_review_a_model_name_changes_nothing(self):
+        o, _, _ = self.final(review(complete=True), "", "sonnet", confirm=False)
+        self.assertEqual((o.get("approve"), o.get("confirmed_by")), ("true", ""))
+
+
+BOT = "github-actions[bot]"
+BASE_BOT, BASE_OTHER = "b" * 40, "c" * 40
+
+
+def comment(cid, login, body):
+    return {"id": cid, "user": {"login": login}, "body": body}
+
+
+def state(cid, login, sha):
+    return comment(cid, login, f"<!-- pr-review:state sha={sha} -->\n_PR review: last reviewed commit._")
+
+
+class StateRunner(Runner):
+    """A fake `gh` that answers the comment listing by running the step's own --jq filter over fixture comments."""
+
+    def setUp(self):
+        super().setUp()
+        (self.bin / "gh").write_text(r"""#!/bin/bash
+args="$*"
+filter=""; prev=""
+for a in "$@"; do [ "$prev" = --jq ] && filter="$a"; prev="$a"; done
+case "$args" in
+  *"-X PATCH"*|*"-X POST"*) echo "$3 $4" >> "$GH_LOG" ;;
+  *"/issues/7/comments"*) jq -r "$filter" "$COMMENTS" ;;
+  "pr view"*isDraft*) echo false ;;
+  "pr view"*changedFiles*) echo "$PR_SIZE" ;;
+  "pr diff"*) echo src/a.py ;;
+  *"/pulls/7/files"*) ;;
+  *"/compare/"*"--jq .status"*) echo ahead ;;
+  *"/compare/"*"vnd.github.diff"*) printf 'diff --git a/src/a.py b/src/a.py\n+one line\n' ;;
+  *"/compare/"*) echo "$HEAD_SHA 1" ;;
+esac
+""")
+
+    def comments(self, *items):
+        f = self.dir / "comments.json"
+        f.write_text(json.dumps(list(items)))
+        return str(f)
+
+
+class GateTests(StateRunner):
+    def gate(self, size, *comments, **env):
+        base = {"ENGINE": "claude", "APPROVAL_ID": "github-token", "PR_NUMBER": "7", "IS_DRAFT": "false",
+                "AUTHOR_TYPE": "User", "CALLER": ".github/workflows/review.yml", "EVENT_ACTION": "synchronize",
+                "TRIVIAL": "0", "BEFORE_SHA": "", "AFTER_SHA": SHA, "LABELS": "", "EFFORT": "medium", "EFFORT_PUSH": "",
+                "INCREMENTAL": "true", "SHADOW": "false", "MODEL": "haiku", "LARGE_MODEL": "sonnet", "LARGE_LINES": "400",
+                "LARGE_FILES": "15", "READER_MODEL": "haiku", "PR_SIZE": size, "COMMENTS": self.comments(*comments)}
+        return self.run_step("gate", {**base, **env})[0]
+
+    def test_a_large_pr_stays_large_on_a_small_push(self):
+        for size in ("900 3", "20 30"):
+            o = self.gate(size, state(1, BOT, BASE_BOT))
+            self.assertEqual((o["mode"], o["base"], o["tier"], o["model"], o["confirm_mode"]),
+                             ("incremental", BASE_BOT, "large", "sonnet", "full"), size)
+            self.assertEqual(f"{o['lines']} {o['files']}", size)
+
+    def test_a_normal_pr_is_confirmed_on_the_same_range(self):
+        o = self.gate("20 3", state(1, BOT, BASE_BOT))
+        self.assertEqual((o["mode"], o["tier"], o["model"], o["confirm_mode"]), ("incremental", "normal", "haiku", "incremental"))
+
+    def test_review_state_is_read_only_from_the_bots_comments(self):
+        for login in (BOT, "github-actions", "claude[bot]"):
+            o = self.gate("20 3", state(1, login, BASE_BOT), state(2, "someone", BASE_OTHER))
+            self.assertEqual(o["base"], BASE_BOT, login)
+        for other in (state(2, "someone", BASE_OTHER), state(2, "github-actions-x", BASE_OTHER),
+                      {"id": 2, "user": None, "body": f"<!-- pr-review:state sha={BASE_OTHER} -->"},
+                      comment(2, BOT, f"A summary that quotes <!-- pr-review:state sha={BASE_OTHER} -->")):
+            o = self.gate("20 3", other)
+            self.assertEqual((o["mode"], o["base"]), ("full", ""), other)
+
+
+class RecordTests(StateRunner):
+    def record(self, *comments):
+        env = {"GH_TOKEN": "x", "PR_NUMBER": "7", "COMMENTS": self.comments(*comments)}
+        return self.run_step("Record the reviewed commit", env)[2]
+
+    def test_only_the_bots_state_comment_is_edited(self):
+        log = self.record(state(11, BOT, BASE_BOT), state(12, "someone", BASE_OTHER),
+                          comment(13, BOT, "A summary that quotes <!-- pr-review:state -->"))
+        self.assertEqual(log.split(), ["PATCH", "repos/o/r/issues/comments/11"])
+        log = self.record(state(12, "someone", BASE_OTHER))
+        self.assertEqual(log.split(), ["POST", "repos/o/r/issues/7/comments"])
+
+
+class GuardTests(Runner):
+    """The conditions around the scripts, which no script test reaches: pinned as whole lines."""
+    IFS = {
+        "Confirm with a second review":
+            "steps.decide.outputs.confirm == 'true' && inputs.engine == 'claude'",
+        "Confirm with a second review (engine api)":
+            "steps.decide.outputs.confirm == 'true' && inputs.engine == 'api'",
+        "Prepare the thread resolution":
+            "steps.reviewed.outputs.ok == 'true' && steps.reviewed.outputs.complete == 'true' && steps.gate.outputs.skip != 'true' && !inputs.shadow",
+        "Final decision":
+            "steps.gate.outputs.skip != 'true' && (inputs.auto-approve || inputs.shadow) && steps.decide.outputs.would == 'true'",
+        "Approve when ready":
+            "steps.final.outputs.approve == 'true' && !inputs.shadow && inputs.approval-identity != 'app'",
+        "Approve as the Claude App":
+            "steps.final.outputs.approve == 'true' && !inputs.shadow && inputs.approval-identity == 'app'",
+        "Record the reviewed commit":
+            "steps.reviewed.outputs.ok == 'true' && steps.reviewed.outputs.complete == 'true' && steps.gate.outputs.skip != 'true' && !inputs.shadow && steps.final.outputs.disagreed != 'true'",
+        "Keep the shadow state":
+            "inputs.shadow && steps.gate.outputs.skip != 'true' && steps.reviewed.outputs.ok == 'true' && steps.reviewed.outputs.complete == 'true' && steps.final.outputs.disagreed != 'true'",
+    }
+
+    def test_if_lines(self):
+        for name, want in self.IFS.items():
+            ifs = [l.strip() for l in step_lines(self.text, name) if l.startswith("        if: ")]
+            self.assertEqual(ifs, [f"if: {want}"], name)
+
+    def test_the_final_step_takes_confirm_from_the_decision(self):
+        self.assertIn("          CONFIRM: ${{ steps.decide.outputs.confirm }}", step_lines(self.text, "Final decision"))
+
+    def test_the_second_review_takes_its_range_from_confirm_mode(self):
+        for name in ("Confirm with a second review", "Confirm with a second review (engine api)"):
+            step = "\n".join(step_lines(self.text, name))
+            self.assertIn("MODE: ${{ steps.gate.outputs.confirm_mode }}", step, name)
+            self.assertNotIn("steps.gate.outputs.mode", step, name)
 
 
 class RecoverAndSummaryTests(Runner):

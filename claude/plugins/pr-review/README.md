@@ -23,7 +23,9 @@ repository's own `.github/pr-review/rubric.md` replaces the built-in rubric.
 posts the comments. Only when it would approve does `confirm-model` (Sonnet) review the PR again,
 silently, and the approval needs both; if Sonnet disagrees, its summary is posted instead. A PR of at
 least `large-min-lines` (400) or `large-min-files` (15) is reviewed by `large-model` (Sonnet) with a
-read-only `context-reader` subagent on `reader-model` (Haiku) for bulk reading. **A large PR is never
+read-only `context-reader` subagent on `reader-model` (Haiku) for bulk reading. The size is that of the
+whole PR, so a small push to a large PR stays in the large tier, and its second review reads the whole
+diff, not only the new commits. **A large PR is never
 approved on one review**: when `confirm-model` is empty or the same as `large-model`, the second review
 runs on `large-model` (an independent second pass); a second review that cannot run means no approval.
 `max-budget-usd` caps each review's spend (default US$5).
@@ -43,8 +45,8 @@ review short.
 review; `trivial-push-lines` (default 0 = off) skips re-reviewing a push of fewer changed lines than that
 on an already-reviewed PR (a human re-approves; the label `review:full` forces a review). Each run's
 cost is written to the run summary and ends the PR's summary comment (`cost-in-comment: false` keeps it in the run
-summary only). Draft and bot PRs are skipped. Not yet implemented: reviewing only
-the commits since the last review, and an `@claude review` comment trigger.
+summary only). Draft and bot PRs are skipped. Not yet implemented: an
+`@claude review` comment trigger.
 
 **Lessons from production use** (a client's review, 2026-10-18). (1) The first, small-model review does not load the repository's CLAUDE.md (`first-review-loads-claude-md`, off by default): with a ~60K-token CLAUDE.md, Haiku 5.5 hit "Autocompact is thrashing" and ended with no review; it reads CLAUDE.md on demand. (2) The run summary prices each stage from its token counts at list price, because the SDK's own cost figure for Haiku 5.5 was about 30x too high. (3) Approvals are posted by `github-actions[bot]` with the workflow token, which needs the repository setting "Allow GitHub Actions to create and approve pull requests"; if your branch rulesets only accept the Claude App's identity, post the verdict and approval from a small extra `claude-code-action` step instead (`claude-code-action` revokes its App token when each step ends), as the client's workflow does.
 

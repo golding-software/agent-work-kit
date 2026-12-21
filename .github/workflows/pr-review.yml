@@ -32,11 +32,11 @@ on:
         type: string
         default: sonnet
       large-model:
-        description: Reviewer for large PRs, with the read-only context-reader subagent. A large PR is approved only after a second review (confirm-model, or this model again when confirm-model is empty or the same)
+        description: Reviewer for large PRs, with the read-only context-reader subagent. A large PR is approved only after a second review (confirm-model, or this model again when confirm-model is empty or the same) that reads its whole diff
         type: string
         default: sonnet
       large-min-lines:
-        description: A PR with at least this many changed lines is large (0 turns the large tier off)
+        description: A PR with at least this many changed lines is large (0 turns the large tier off). Measured on the whole PR, also on an incremental push
         type: number
         default: 400
       large-min-files:
@@ -60,7 +60,7 @@ on:
         type: boolean
         default: true
       incremental:
-        description: On a new push to a PR that was already reviewed, review only the commits since the last reviewed one (found from a state comment the workflow keeps), and resolve the earlier review threads the new code fixes. A force-push, a rebase or the label review:full gives a full review
+        description: On a new push to a PR that was already reviewed, review only the commits since the last reviewed one (found from a state comment the workflow keeps), and resolve the earlier review threads the new code fixes. A force-push, a rebase or the label review:full gives a full review. On a large PR the second review still reads the whole diff
         type: boolean
         default: true
       effort-on-push:
@@ -229,7 +229,7 @@ jobs:
           echo "skip=false" >> "$GITHUB_OUTPUT"
           effort="$EFFORT"; if [ "$EVENT_ACTION" = synchronize ] && [ -n "$EFFORT_PUSH" ]; then effort="$EFFORT_PUSH"; fi
           echo "effort=$effort" >> "$GITHUB_OUTPUT"
-          # Size the PR: normal = the first reviewer (Haiku by default) alone; large = the large-tier
+          # Size the WHOLE PR (an incremental push does not make a large PR small): normal = the first reviewer (Haiku by default) alone; large = the large-tier
           # model, which delegates bulk reading to a read-only Haiku subagent.
           read -r lines files < <(gh pr view "$PR_NUMBER" --repo "$GITHUB_REPOSITORY" --json additions,deletions,changedFiles \
             --jq '"\(.additions + .deletions) \(.changedFiles)"')
@@ -245,7 +245,8 @@ jobs:
                 base=$(grep -oE '[0-9a-f]{40}' "$RUNNER_TEMP/shadowstate/sha" 2>/dev/null | head -1 || true)
               fi
             else
-              base=$(gh api "repos/$GITHUB_REPOSITORY/issues/$PR_NUMBER/comments" --paginate --jq '.[] | select(.body | contains("<!-- pr-review:state")) | .body' 2>/dev/null | grep -oE 'sha=[0-9a-f]{40}' | tail -1 | cut -d= -f2 || true)
+              # only the bot's own state comment counts (the same authors as ci/threads_settled.py)
+              base=$(gh api "repos/$GITHUB_REPOSITORY/issues/$PR_NUMBER/comments" --paginate --jq '.[] | select((.user.login // "") | test("^(claude|github-actions)(\\[bot\\])?$")) | select((.body // "") | startswith("<!-- pr-review:state sha=")) | .body' 2>/dev/null | grep -oE 'sha=[0-9a-f]{40}' | tail -1 | cut -d= -f2 || true)
             fi
             if [ -n "$base" ] && [ "$(gh api "repos/$GITHUB_REPOSITORY/compare/$base...$HEAD_SHA" --jq .status 2>/dev/null || true)" = ahead ] \
                && gh api "repos/$GITHUB_REPOSITORY/compare/$base...$HEAD_SHA" -H "Accept: application/vnd.github.diff" > "$RUNNER_TEMP/incremental.diff" 2>/dev/null \
@@ -283,8 +284,8 @@ jobs:
                 mode=full; base=""
                 echo "full review: the commits since the last review are a merge of the base branch (none of the PR's own, or they could not be told apart)"
               else
-                lines=$(grep -cE '^[+-][^+-]' "$RUNNER_TEMP/incremental.diff" || true); files=$(grep -c '^diff --git' "$RUNNER_TEMP/incremental.diff" || true)
-                echo "incremental review: ${base:0:7}..${HEAD_SHA:0:7} ($lines changed lines in $files files)"
+                inc_lines=$(grep -cE '^[+-][^+-]' "$RUNNER_TEMP/incremental.diff" || true); inc_files=$(grep -c '^diff --git' "$RUNNER_TEMP/incremental.diff" || true)
+                echo "incremental review: ${base:0:7}..${HEAD_SHA:0:7} ($inc_lines changed lines in $inc_files files)"
               fi
             else
               base=""; echo "full review: no usable last-reviewed commit (none recorded, or the branch was rewritten)"
@@ -298,6 +299,9 @@ jobs:
           if { [ "$LARGE_LINES" -gt 0 ] && [ "$lines" -ge "$LARGE_LINES" ]; } || { [ "$LARGE_FILES" -gt 0 ] && [ "$files" -ge "$LARGE_FILES" ]; }; then tier=large; model="$LARGE_MODEL"; fi
           echo "PR size: $lines changed lines in $files files -> $tier tier, $model"
           { echo "tier=$tier"; echo "model=$model"; echo "lines=$lines"; echo "files=$files"; } >> "$GITHUB_OUTPUT"
+          # A large PR's second review reads the whole diff, also on an incremental push.
+          confirm_mode="$mode"; if [ "$tier" = large ]; then confirm_mode=full; fi
+          echo "confirm_mode=$confirm_mode" >> "$GITHUB_OUTPUT"
           if [ "$tier" = large ]; then
             agents=$(jq -cn --arg m "$READER_MODEL" '{"context-reader": {
               description: "Read-only context gatherer for a PR review. Give it ONE bounded question about the codebase (where a function is called and how, which tests cover a file, what a long file or migration does) and it returns facts with file:line. It never judges correctness.",
@@ -1970,8 +1974,8 @@ jobs:
             TICKETS REQUIRED: ${{ inputs.require-ticket }}
             TICKET TEXT FILE: ${{ runner.temp }}/ticket.md
             RUBRIC FILE: ${{ steps.rubric.outputs.path }}
-            MODE: ${{ steps.gate.outputs.mode }}
-            INCREMENTAL DIFF FILE: ${{ steps.gate.outputs.mode == 'incremental' && format('{0}/incremental.diff', runner.temp) || 'none' }}
+            MODE: ${{ steps.gate.outputs.confirm_mode }}
+            INCREMENTAL DIFF FILE: ${{ steps.gate.outputs.confirm_mode == 'incremental' && format('{0}/incremental.diff', runner.temp) || 'none' }}
             OPEN EARLIER THREADS: ${{ steps.threads.outputs.open }} (file: ${{ runner.temp }}/threads.json)
 
             A first review found this pull request ready to approve. Review it again, independently, before
@@ -2017,7 +2021,7 @@ jobs:
           TIER: ${{ steps.gate.outputs.tier }}
           LINES: ${{ steps.gate.outputs.lines }}
           FILES: ${{ steps.gate.outputs.files }}
-          MODE: ${{ steps.gate.outputs.mode }}
+          MODE: ${{ steps.gate.outputs.confirm_mode }}
           BASE: ${{ steps.gate.outputs.base }}
           SHADOW: ${{ inputs.shadow }}
           RUBRIC: ${{ steps.rubric.outputs.path }}
@@ -2221,7 +2225,8 @@ jobs:
           PR_NUMBER: ${{ github.event.pull_request.number }}
           FIRST: ${{ steps.reviewed.outputs.result }}
           SECOND: ${{ steps.confirm.outputs.structured_output || steps.confirm_api.outputs.structured_output }}
-          CONFIRMED_BY: ${{ steps.decide.outputs.confirm == 'true' && steps.decide.outputs.confirm_model || '' }}
+          CONFIRM: ${{ steps.decide.outputs.confirm }}
+          CONFIRMED_BY: ${{ steps.decide.outputs.confirm_model }}
           HEAD_SHA: ${{ github.event.pull_request.head.sha }}
           ON_MINOR: ${{ inputs.approve-on-minor }}
           MAXF: ${{ inputs.approve-max-findings }}
@@ -2230,7 +2235,8 @@ jobs:
           SHADOW: ${{ inputs.shadow }}
         run: |
           echo "approve=false" >> "$GITHUB_OUTPUT"
-          if [ -n "$CONFIRMED_BY" ]; then RESULT="$SECOND"; else RESULT="$FIRST"; fi
+          # Which result decides follows the decision step's `confirm`, never whether a model name is set; the name is a label.
+          if [ "$CONFIRM" = true ]; then RESULT="$SECOND"; CONFIRMED_BY="${CONFIRMED_BY:-model not named}"; else RESULT="$FIRST"; CONFIRMED_BY=""; fi
           verdict=$(jq -r '.verdict // empty' <<<"$RESULT" 2>/dev/null)
           blockers=$(jq -r '.blockers // 99' <<<"$RESULT" 2>/dev/null)
           majors=$(jq -r '.majors // 99' <<<"$RESULT" 2>/dev/null)
@@ -2377,7 +2383,7 @@ jobs:
         run: |
           body="<!-- pr-review:state sha=$HEAD_SHA -->
           _PR review: last reviewed commit \`${HEAD_SHA:0:7}\`. This comment is kept by the review workflow and edited on every reviewed push._"
-          cid=$(gh api "repos/$GITHUB_REPOSITORY/issues/$PR_NUMBER/comments" --paginate --jq '.[] | select(.body | contains("<!-- pr-review:state")) | .id' | tail -1)
+          cid=$(gh api "repos/$GITHUB_REPOSITORY/issues/$PR_NUMBER/comments" --paginate --jq '.[] | select((.user.login // "") | test("^(claude|github-actions)(\\[bot\\])?$")) | select((.body // "") | startswith("<!-- pr-review:state sha=")) | .id' | tail -1)
           if [ -n "$cid" ]; then gh api -X PATCH "repos/$GITHUB_REPOSITORY/issues/comments/$cid" -f body="$body" >/dev/null
           else gh api -X POST "repos/$GITHUB_REPOSITORY/issues/$PR_NUMBER/comments" -f body="$body" >/dev/null; fi
           echo "recorded ${HEAD_SHA:0:7} as the last reviewed commit"
