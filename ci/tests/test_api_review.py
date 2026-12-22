@@ -82,7 +82,7 @@ class FakeClient:
 
 
 REVIEW_OK = {"verdict": "ready", "blockers": 0, "majors": 0, "findings": 1, "resolved": ["PRRT_a"],
-             "report": "**Verdict: ready**",
+             "report": "**Verdict: ready**", "complete": True,
              "comments": [{"path": "src/app.py", "line": 2, "severity": "minor", "body": "Name it."},
                           {"path": "src/app.py", "line": 40, "severity": "major", "body": "Off the diff."}]}
 
@@ -236,7 +236,7 @@ class LoopTests(Base):
         self.assertNotIn("could not be placed", json.loads((self.dir / "out.json").read_text())["report"])
 
     def test_confirm_and_preloaded_conventions(self):
-        res = {"verdict": "ready", "blockers": 0, "majors": 0, "findings": 0, "summary": "ok"}
+        res = {"verdict": "ready", "blockers": 0, "majors": 0, "findings": 0, "summary": "ok", "complete": True}
         rc, client = self.run_main("confirm", [msg(text(json.dumps(res)))], ["--model", "sonnet", "--preload-conventions", "true"])
         self.assertEqual(rc, 0)
         self.assertEqual(client.requests[0]["model"], "claude-sonnet-5-5")
@@ -254,6 +254,38 @@ class LoopTests(Base):
         self.assertIn("Limit reached", last_results[-1]["text"])
         rec = json.loads((self.dir / "usage.json").read_text())[0]
         self.assertEqual((rec["subtype"], rec["is_error"]), ("error_max_turns", True))
+
+    def test_complete_is_required_and_normalised(self):
+        for schema in (ar.REVIEW_SCHEMA, ar.CONFIRM_SCHEMA):
+            self.assertIn("complete", schema["required"])
+            self.assertEqual(schema["properties"]["complete"], {"type": "boolean"})
+        # a result without `complete` is no result: one nudge, then a failure (fail closed)
+        no_flag = {k: v for k, v in REVIEW_OK.items() if k != "complete"}
+        rc, _ = self.run_main("review", [msg(text(json.dumps(no_flag))), msg(text(json.dumps(no_flag)))])
+        self.assertEqual(rc, 1)
+        self.assertEqual(json.loads((self.dir / "usage.json").read_text())[0]["subtype"], "error_no_result")
+        # false stays false; anything that is not the boolean true is written as false
+        for given, want in ((False, False), (None, False), ("true", False), (True, True)):
+            rc, _ = self.run_main("review", [msg(text(json.dumps({**REVIEW_OK, "complete": given})))])
+            self.assertEqual(rc, 0)
+            self.assertIs(json.loads((self.dir / "out.json").read_text())["complete"], want)
+        res = {"verdict": "ready", "blockers": 0, "majors": 0, "findings": 0, "summary": "ok", "complete": False}
+        rc, _ = self.run_main("confirm", [msg(text(json.dumps(res)))])
+        self.assertEqual(rc, 0)
+        self.assertIs(json.loads((self.dir / "out.json").read_text())["complete"], False)
+
+    def test_prompts_define_complete(self):
+        for task in (ar.REVIEW_TASK, ar.CONFIRM_TASK):
+            self.assertIn("`complete`: true ONLY if you read the whole change", task)
+
+    def test_limit_forces_complete_false(self):
+        # the model is told to stop reading at the turn limit and then claims it finished: the script does not believe it
+        calls = [msg(tool_use("t1", "list_dir", path="."), stop="tool_use"),
+                 msg(tool_use("t2", "list_dir", path="."), stop="tool_use"),
+                 msg(text(json.dumps({**REVIEW_OK, "complete": True})))]
+        rc, _ = self.run_main("review", calls, ["--max-turns", "2"])
+        self.assertEqual(rc, 0)
+        self.assertIs(json.loads((self.dir / "out.json").read_text())["complete"], False)
 
     def test_budget_stop(self):
         big = usage(0, 0, wr=400_000)   # $0.05 per call on Haiku

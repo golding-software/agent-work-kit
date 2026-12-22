@@ -285,7 +285,11 @@ REVIEW_TASK = """You review one GitHub pull request in a CI job and return a str
    reverse), report ONE finding that names both sources and says who must decide (the rule owner), as a question; never
    a blocker and a major that contradict each other. Count findings by distinct issue.
 6. The counts: `blockers` and `majors` you reported, and `findings`, the TOTAL of every severity (blockers, majors,
-   minors and questions) in your comments and report. The workflow decides approval from them, not you."""
+   minors and questions) in your comments and report. The workflow decides approval from them, not you.
+7. `complete`: true ONLY if you read the whole change (every changed file, every line of the diff) and finished every step
+   above. false if you stopped early, could not read something, a read did not come back, or you hit a turn or budget
+   limit. Being honest here costs nothing: a false `complete` only means a person reviews the PR; the workflow never
+   approves a review that is not complete."""
 
 CONFIRM_TASK = """A first review found this pull request ready to approve. Review it again, independently, before it is
 approved, and return a structured result. Nothing you write is posted unless you do not confirm. Follow the rubric at the
@@ -297,7 +301,11 @@ end exactly.
 2. If there are earlier threads, judge from the current code which are still open; those count toward `findings`.
 3. Return your verdict, how many blocker and major findings, `findings` (the TOTAL number of findings of any severity,
    minors and questions included), and in `summary` your summary in the rubric's format (it is posted only if you do
-   not confirm)."""
+   not confirm).
+4. `complete`: true ONLY if you read the whole change (every changed file, every line of the diff) and finished every step
+   above. false if you stopped early, could not read something, a read did not come back, or you hit a turn or budget
+   limit. Being honest here costs nothing: a false `complete` only means a person reviews the PR; the workflow never
+   approves a review that is not complete."""
 
 VERDICT = {"type": "string", "enum": ["ready", "ready_after_minor_fixes", "changes_needed"]}
 REVIEW_SCHEMA = {
@@ -305,21 +313,22 @@ REVIEW_SCHEMA = {
     "properties": {
         "verdict": VERDICT, "blockers": {"type": "integer"}, "majors": {"type": "integer"},
         "findings": {"type": "integer"}, "resolved": {"type": "array", "items": {"type": "string"}},
-        "report": {"type": "string"},
+        "report": {"type": "string"}, "complete": {"type": "boolean"},
         "comments": {"type": "array", "items": {
             "type": "object",
             "properties": {"path": {"type": "string"}, "line": {"type": "integer"},
                            "severity": {"type": "string", "enum": SEVERITIES}, "body": {"type": "string"}},
             "required": ["path", "line", "severity", "body"], "additionalProperties": False}},
     },
-    "required": ["verdict", "blockers", "majors", "findings", "resolved", "report", "comments"],
+    "required": ["verdict", "blockers", "majors", "findings", "resolved", "report", "comments", "complete"],
     "additionalProperties": False,
 }
 CONFIRM_SCHEMA = {
     "type": "object",
     "properties": {"verdict": VERDICT, "blockers": {"type": "integer"}, "majors": {"type": "integer"},
-                   "findings": {"type": "integer"}, "summary": {"type": "string"}},
-    "required": ["verdict", "blockers", "majors", "findings", "summary"],
+                   "findings": {"type": "integer"}, "summary": {"type": "string"},
+                   "complete": {"type": "boolean"}},
+    "required": ["verdict", "blockers", "majors", "findings", "summary", "complete"],
     "additionalProperties": False,
 }
 
@@ -445,6 +454,7 @@ def run_loop(client, a, tally, system, first, schema, ws, diff_lines):
     budget = float(a.max_budget_usd) if a.max_budget_usd else None
     max_turns = int(a.max_turns) if a.max_turns else None
     nudged = False
+    limited = False     # a tool call was refused because the turn or budget limit was reached: the review is cut short
     while True:
         over_turns = max_turns is not None and tally.calls >= max_turns
         if over_turns and tally.calls >= max_turns + GRACE_CALLS:
@@ -471,6 +481,8 @@ def run_loop(client, a, tally, system, first, schema, ws, diff_lines):
         if not uses:
             result = final_json(msg)
             if result is not None and all(k in result for k in schema["required"]):
+                if limited:
+                    result["complete"] = False   # whatever the model says, it was told to stop reading
                 return result, "success", None
             if nudged:
                 return None, "error_no_result", "the model ended without a valid JSON result"
@@ -480,6 +492,7 @@ def run_loop(client, a, tally, system, first, schema, ws, diff_lines):
         closing = over_turns or (max_turns is not None and tally.calls + 1 >= max_turns) or (
             budget is not None and tally.cost + 1.5 * tally.last >= budget)
         results = []
+        limited = limited or closing
         for u in uses:
             if closing:
                 results.append({"type": "tool_result", "tool_use_id": u.id, "is_error": True,
@@ -582,6 +595,7 @@ def main(argv=None, client=None):
     if result is None:
         finish(tally, subtype, error)
         return 1
+    result["complete"] = result.get("complete") is True   # anything but a plain true is "not complete"
     if a.command == "review":
         comments = [] if a.shadow else result.get("comments") or []
         payload, rest = place_comments(comments, read_text(a.pr_diff_file) if a.pr_diff_file else diff_text, a.head_sha)
