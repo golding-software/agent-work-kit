@@ -29,12 +29,14 @@ Standard library only, except `anthropic`, which is imported when a review runs.
 import argparse, json, os, re, subprocess, sys
 from pathlib import Path
 
-MODELS = {"haiku": "claude-haiku-5-5", "sonnet": "claude-sonnet-5-5", "opus": "claude-opus-5-5", "fable": "claude-fable-5-2"}
+MODELS = {"haiku": "claude-haiku-5-5", "sonnet": "claude-sonnet-5-6", "opus": "claude-opus-5-6", "fable": "claude-fable-5-2"}
 # USD per million tokens: input, output, cache read; a model with a long-prompt tier adds (threshold, input, output, cache read).
 # Cache writes (5-minute TTL) cost 1.25x the input price. Cache reads differ per model (0.025x to 0.1x), so each has its own.
 PRICES = {
     "claude-fable-5-2": (8.0, 40.0, 0.20, None),
     "claude-haiku-5-5": (0.10, 0.50, 0.01, (100_000, 0.50, 2.50, 0.05)),
+    "claude-sonnet-5-6": (2.0, 10.0, 0.10, None),
+    "claude-opus-5-6": (4.0, 20.0, 0.20, None),
     "claude-sonnet-5-5": (2.0, 10.0, 0.10, None),
     "claude-opus-5-5": (4.0, 20.0, 0.20, None),
 }
@@ -473,6 +475,9 @@ def run_loop(client, a, tally, system, first, schema, ws, diff_lines):
             return None, "refusal", f"the model declined the request (category {getattr(d, 'category', None)}): {getattr(d, 'explanation', '') or ''}"[:400]
         if stop == "max_tokens":
             return None, "error_max_tokens", f"the answer passed max_tokens ({MAX_TOKENS})"
+        if stop == "schema_enforcement_failed":
+            # The answer did not match the output schema, so it is not a result, even if its JSON looks complete.
+            return None, "error_schema_enforcement_failed", "the model's answer did not match the review schema: no result"
         # The response content goes back unchanged: thinking blocks are only valid exactly as they came.
         messages.append({"role": "assistant", "content": msg.content})
         if stop == "pause_turn":

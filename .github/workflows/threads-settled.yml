@@ -53,9 +53,10 @@ jobs:
           import argparse, json, os, re, sys, time, urllib.error, urllib.request
           from pathlib import Path
 
-          BOT_RE = re.compile(r"(claude|github-actions)(\[bot\])?")
           FIXED_RE = re.compile(r"<!-- pr-review:fixed sha=([0-9a-f]{40}) -->")
           STATE_RE = re.compile(r"<!-- pr-review:state sha=([0-9a-f]{40}) -->")
+          REST_BOT_LOGIN = "github-actions[bot]"   # REST issue comments: the workflow token's account
+          GRAPHQL_BOT_LOGIN = "github-actions"     # GraphQL: the same account without the suffix
           POLL_SECONDS = 20
           APPEAR_SECONDS = 180   # how long to wait for the review's run to be registered on the commit
 
@@ -67,7 +68,7 @@ jobs:
                   nodes {
                     isResolved isOutdated path
                     opening: comments(first: 1) { nodes { url author { login } } }
-                    last: comments(last: 1) { nodes { url body author { login } } }
+                    last: comments(last: 1) { nodes { url body author { login __typename } } }
                   }
                 }
               }
@@ -75,18 +76,24 @@ jobs:
           }"""
 
 
-          def is_bot(login):
-              """True for the review's bot logins: GraphQL says github-actions, REST says github-actions[bot]."""
-              return login is not None and BOT_RE.fullmatch(login) is not None
+          def is_bot(author):
+              """True for the workflow's bot as a GraphQL author: login github-actions and typename Bot."""
+              return (author is not None and author.get("login") == GRAPHQL_BOT_LOGIN
+                      and author.get("__typename") == "Bot")
+
+
+          def is_bot_comment(comment):
+              """True for the workflow's bot as a REST issue comment: login github-actions[bot] and type Bot."""
+              user = comment.get("user") or {}
+              return user.get("login") == REST_BOT_LOGIN and user.get("type") == "Bot"
 
 
           def reviewed_sha(issue_comments):
-              """The sha in the last state marker written by a bot (REST issue comments), or None."""
+              """The sha in the last state marker written by the bot (REST issue comments), or None."""
               sha = None
               for c in issue_comments:
-                  login = ((c.get("user") or {}).get("login"))
-                  m = STATE_RE.search(c.get("body") or "")
-                  if m and is_bot(login):
+                  m = STATE_RE.match(c.get("body") or "")
+                  if m and is_bot_comment(c):
                       sha = m.group(1)
               return sha
 
@@ -109,10 +116,11 @@ jobs:
                   return "outdated", url, ""
               if last is None:
                   return "unsettled", url, "the thread has no comments"
-              login = _login(last)
-              if not is_bot(login):
+              author = last.get("author")
+              if not is_bot(author):
+                  login = _login(last)
                   return "unsettled", url, f"last comment is from {login if login is not None else 'a deleted user'}"
-              m = FIXED_RE.search(last.get("body") or "")
+              m = FIXED_RE.match(last.get("body") or "")
               if not m:
                   return "unsettled", url, "the bot's last comment is not a settled reply"
               marker = m.group(1)

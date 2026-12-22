@@ -25,9 +25,11 @@ silently, and the approval needs both; if Sonnet disagrees, its summary is poste
 least `large-min-lines` (400) or `large-min-files` (15) is reviewed by `large-model` (Sonnet) with a
 read-only `context-reader` subagent on `reader-model` (Haiku) for bulk reading. The size is that of the
 whole PR, so a small push to a large PR stays in the large tier, and its second review reads the whole
-diff, not only the new commits. **A large PR is never
+diff, not only the new commits. Every second review reads the whole diff, on every tier. **A large PR is never
 approved on one review**: when `confirm-model` is empty or the same as `large-model`, the second review
 runs on `large-model` (an independent second pass); a second review that cannot run means no approval.
+An incremental review (a push to a PR already reviewed) with `confirm-model` empty also gets a second review,
+on the model that made the first one.
 `max-budget-usd` caps each review's spend (default US$5).
 
 **An unfinished review is never approved** (v1.3.0). Every review's result carries a required boolean

@@ -25,9 +25,13 @@ except ImportError:  # the yaml assertions are skipped without PyYAML
     yaml = None
 
 
-def node(login, body="", url=URL):
-    """A comment node as GraphQL returns it; login None is a deleted user (a null author)."""
-    return {"url": url, "body": body, "author": None if login is None else {"login": login}}
+def node(login, body="", url=URL, typename=None):
+    """A comment node as GraphQL returns it; login None is a deleted user (a null author). The author's type
+    defaults to Bot for the workflow's account (login github-actions) and User for everyone else."""
+    if login is None:
+        return {"url": url, "body": body, "author": None}
+    kind = typename or ("Bot" if login == "github-actions" else "User")
+    return {"url": url, "body": body, "author": {"login": login, "__typename": kind}}
 
 
 def marker(sha):
@@ -40,9 +44,12 @@ def thread(*comments, resolved=False, outdated=False):
             "opening": {"nodes": [comments[0]]}, "last": {"nodes": [comments[-1]]}}
 
 
-def issue_comment(login, body):
-    """A REST issue comment; login None gives a null user."""
-    return {"user": None if login is None else {"login": login}, "body": body}
+def issue_comment(login, body, kind=None):
+    """A REST issue comment; login None gives a null user. The user's type defaults to Bot for an [bot] login."""
+    if login is None:
+        return {"user": None, "body": body}
+    kind = kind or ("Bot" if login.endswith("[bot]") else "User")
+    return {"user": {"login": login, "type": kind}, "body": body}
 
 
 def state(sha):
@@ -54,12 +61,27 @@ class JudgeTests(unittest.TestCase):
         t = thread(node("alice", "nit"), resolved=True)
         self.assertEqual(ts.evaluate([t], HEAD, None), [])
 
-    def test_marker_at_head_passes_for_each_bot_login(self):
-        for login in ("github-actions", "github-actions[bot]", "claude[bot]"):
-            with self.subTest(login=login):
-                t = thread(node("alice", "please fix"), node(login, marker(HEAD)))
-                self.assertEqual(ts.evaluate([t], HEAD, None), [])
-                self.assertEqual(ts.settled_count([t], HEAD, None), 1)
+    def test_marker_at_head_passes_from_the_workflow_bot(self):
+        # GraphQL names the workflow's account without the [bot] suffix, with typename Bot
+        t = thread(node("alice", "please fix"), node("github-actions", marker(HEAD)))
+        self.assertEqual(ts.evaluate([t], HEAD, None), [])
+        self.assertEqual(ts.settled_count([t], HEAD, None), 1)
+
+    def test_marker_from_other_accounts_is_unsettled(self):
+        # the marker counts only from the workflow's account: same login with type User, the suffixed form, another app
+        for login, kind in (("github-actions", "User"), ("github-actions[bot]", "Bot"), ("claude", "Bot")):
+            with self.subTest(login=login, kind=kind):
+                t = thread(node("alice", "please fix"), node(login, marker(HEAD), typename=kind))
+                [(_, reason)] = ts.evaluate([t], HEAD, None)
+                self.assertEqual(reason, f"last comment is from {login}")
+
+    def test_marker_must_start_the_comment(self):
+        t = thread(node("alice", "please fix"), node("github-actions", "Settled. " + marker(HEAD)))
+        [(_, reason)] = ts.evaluate([t], HEAD, None)
+        self.assertEqual(reason, "the bot's last comment is not a settled reply")
+
+    def test_thread_query_asks_for_the_author_type(self):
+        self.assertIn("__typename", ts.QUERY)
 
     def test_older_marker_passes_when_head_is_reviewed(self):
         t = thread(node("alice", "please fix"), node("github-actions", marker(OLD)))
@@ -80,7 +102,7 @@ class JudgeTests(unittest.TestCase):
         self.assertEqual(reason, "last comment is from alice")
 
     def test_later_non_marker_bot_comment_is_unsettled(self):
-        t = thread(node("alice", "please fix"), node("github-actions", marker(HEAD)), node("claude", "thanks"))
+        t = thread(node("alice", "please fix"), node("github-actions", marker(HEAD)), node("github-actions", "thanks"))
         [(_, reason)] = ts.evaluate([t], HEAD, HEAD)
         self.assertEqual(reason, "the bot's last comment is not a settled reply")
 
@@ -138,8 +160,16 @@ class ReviewedShaTests(unittest.TestCase):
                     issue_comment("alice", state(MAL))]
         self.assertEqual(ts.reviewed_sha(comments), OLD)
 
-    def test_claude_bot_state_comment_counts(self):
-        self.assertEqual(ts.reviewed_sha([issue_comment("claude[bot]", state(NEW))]), NEW)
+    def test_state_comment_counts_only_from_the_workflow_account(self):
+        # REST login github-actions[bot] with type Bot; other forms and other accounts do not count
+        for c in (issue_comment("claude[bot]", state(NEW)),
+                  issue_comment("github-actions", state(NEW)),
+                  issue_comment("github-actions[bot]", state(NEW), kind="User")):
+            with self.subTest(user=c["user"]):
+                self.assertIsNone(ts.reviewed_sha([c]))
+
+    def test_state_marker_must_start_the_comment(self):
+        self.assertIsNone(ts.reviewed_sha([issue_comment("github-actions[bot]", "Reviewed. " + state(NEW))]))
 
     def test_none_without_a_bot_state_comment(self):
         self.assertIsNone(ts.reviewed_sha([]))
@@ -272,10 +302,10 @@ class DriftGuardTests(unittest.TestCase):
         self.assertIn(fixed, text)
         self.assertIn(state_line, text)
         sample = "e" * 40
-        m = ts.FIXED_RE.search(fixed.replace("$HEAD_SHA", sample))
+        m = ts.FIXED_RE.match(fixed.replace("$HEAD_SHA", sample))
         self.assertIsNotNone(m)
         self.assertEqual(m.group(1), sample)
-        m = ts.STATE_RE.search(state_line.replace("$HEAD_SHA", sample))
+        m = ts.STATE_RE.match(state_line.replace("$HEAD_SHA", sample))
         self.assertIsNotNone(m)
         self.assertEqual(m.group(1), sample)
 

@@ -182,8 +182,19 @@ class CostTests(unittest.TestCase):
         self.assertAlmostEqual(ar.call_cost("claude-haiku-5-5", usage(50_000, 10_000)), 0.005 + 0.005)
         # over 100K prompt tokens (input + cache), the whole call is billed at Haiku's long-prompt price
         self.assertAlmostEqual(ar.call_cost("claude-haiku-5-5", usage(10_000, 10_000, rd=95_000)), (10_000 * 0.5 + 10_000 * 2.5 + 95_000 * 0.05) / 1e6)
-        self.assertEqual(ar.resolve_model("sonnet"), "claude-sonnet-5-5")
+        self.assertEqual(ar.resolve_model("sonnet"), "claude-sonnet-5-6")
+        self.assertEqual(ar.resolve_model("opus"), "claude-opus-5-6")
         self.assertEqual(ar.resolve_model("claude-opus-5-5"), "claude-opus-5-5")
+        self.assertEqual(ar.resolve_model("claude-sonnet-5-5"), "claude-sonnet-5-5")
+
+    def test_the_5_6_models_have_their_own_prices(self):
+        # the 5.6 aliases have their own price entries (input, output and cache read, per million tokens)
+        self.assertAlmostEqual(ar.call_cost("claude-sonnet-5-6", usage(1_000_000, 100_000)), 2 + 1)
+        self.assertAlmostEqual(ar.call_cost("claude-sonnet-5-6", usage(0, 0, rd=1_000_000, wr=1_000_000)), 0.10 + 2.5)
+        self.assertAlmostEqual(ar.call_cost("claude-opus-5-6", usage(1_000_000, 100_000)), 4 + 2)
+        self.assertAlmostEqual(ar.call_cost("claude-opus-5-6", usage(0, 0, rd=1_000_000)), 0.20)
+        # the 5.5 entries stay: a caller may name the full id
+        self.assertAlmostEqual(ar.call_cost("claude-opus-5-5", usage(1_000_000, 100_000)), 4 + 2)
 
     def test_fable_and_unknown_prices(self):
         # Fable 5.2: $8 in, $40 out, cache read $0.20 (0.025x, not 0.1x), cache write 1.25x input
@@ -192,6 +203,31 @@ class CostTests(unittest.TestCase):
         self.assertAlmostEqual(ar.call_cost("claude-opus-5-5", usage(0, 0, rd=1_000_000)), 0.20)
         # a model missing from the table is budgeted at UNKNOWN_PRICE: 10 in, 50 out, cache read 1.0
         self.assertAlmostEqual(ar.call_cost("claude-unknown-9-9", usage(1_000_000, 100_000, rd=1_000_000)), 10 + 5 + 1.0)
+
+
+class SchemaTests(unittest.TestCase):
+    STANDARD = {"type", "properties", "items", "enum", "required", "additionalProperties", "description"}
+
+    def keywords(self, node, out):
+        """The schema keywords used in a JSON Schema: property names under `properties` are not keywords."""
+        if isinstance(node, dict):
+            for k, v in node.items():
+                if k == "properties":
+                    for sub in v.values():
+                        self.keywords(sub, out)
+                else:
+                    out.add(k)
+                    self.keywords(v, out)
+        elif isinstance(node, list):
+            for v in node:
+                self.keywords(v, out)
+        return out
+
+    def test_output_and_tool_schemas_use_only_standard_keywords(self):
+        schemas = [ar.REVIEW_SCHEMA, ar.CONFIRM_SCHEMA] + [t["input_schema"] for t in ar.tool_specs(True)]
+        for schema in schemas:
+            used = self.keywords(schema, set())
+            self.assertLessEqual(used, self.STANDARD, schema.get("properties", {}).keys())
 
 
 class LoopTests(Base):
@@ -239,7 +275,7 @@ class LoopTests(Base):
         res = {"verdict": "ready", "blockers": 0, "majors": 0, "findings": 0, "summary": "ok", "complete": True}
         rc, client = self.run_main("confirm", [msg(text(json.dumps(res)))], ["--model", "sonnet", "--preload-conventions", "true"])
         self.assertEqual(rc, 0)
-        self.assertEqual(client.requests[0]["model"], "claude-sonnet-5-5")
+        self.assertEqual(client.requests[0]["model"], "claude-sonnet-5-6")
         self.assertEqual(client.requests[0]["output_config"]["format"]["schema"], ar.CONFIRM_SCHEMA)
         self.assertIn("=== AGENTS.md ===\nUse tabs.", client.requests[0]["messages"][0]["content"][0]["text"])
         self.assertEqual(json.loads((self.dir / "out.json").read_text())["summary"], "ok")
@@ -316,6 +352,16 @@ class LoopTests(Base):
         rec = json.loads((self.dir / "usage.json").read_text())[0]
         self.assertEqual((rec["subtype"], rec["num_turns"]), ("error_api", 1))   # the call before the error is still counted
         self.assertIn("API error 400: Your credit balance is too low", rec["result"])
+
+    def test_schema_enforcement_failure_is_an_error_not_a_result(self):
+        # the answer parses and has every required key, but the API says it did not match the schema: still no result
+        answer = {"verdict": "ready", "blockers": 0, "majors": 0, "findings": 0, "resolved": [], "report": "ok",
+                  "comments": [], "complete": True}
+        rc, _ = self.run_main("review", [msg(text(json.dumps(answer)), stop="schema_enforcement_failed")])
+        self.assertEqual(rc, 1)
+        rec = json.loads((self.dir / "usage.json").read_text())[0]
+        self.assertEqual((rec["subtype"], rec["is_error"]), ("error_schema_enforcement_failed", True))
+        self.assertIn("did not match the review schema", rec["result"])
 
     def test_long_diff_gets_read_diff(self):
         long = DIFF + "".join(f"+pad {n}\n" for n in range(60_000))
