@@ -121,10 +121,10 @@ class DecideTests(Runner):
         o = self.decide(review(complete=True), first="haiku", confirm="", mode="incremental")
         self.assertEqual((o["would"], o["confirm"], o["confirm_model"]), ("true", "true", "haiku"))
 
-    def test_incremental_review_with_confirm_model_set_is_unchanged(self):
-        # the rule above is for an empty confirm-model only: a named one keeps its old behaviour
+    def test_incremental_review_with_the_same_confirm_model_is_confirmed_on_the_first_model(self):
+        # confirm-model equal to the first model counts as empty: the second review runs on that model
         o = self.decide(review(complete=True), first="haiku", confirm="haiku", mode="incremental")
-        self.assertEqual((o["would"], o["confirm"]), ("true", "false"))
+        self.assertEqual((o["would"], o["confirm"], o["confirm_model"]), ("true", "true", "haiku"))
 
     def test_large_tier_always_confirms(self):
         # same model: a second pass on that model; empty: the same; different: that one
@@ -358,6 +358,9 @@ class WorkflowTextTests(Runner):
 
     def test_background_tasks_are_off_for_both_claude_reviews(self):
         self.assertEqual(self.text.count("CLAUDE_CODE_DISABLE_BACKGROUND_TASKS: '1'"), 2)
+
+    def test_decide_step_passes_the_review_mode(self):
+        self.assertIn("          MODE: ${{ steps.gate.outputs.mode }}", step_lines(self.text, "Decide whether a second review must confirm"))
 
     def test_confirm_steps_use_the_model_the_decision_chose(self):
         self.assertNotIn("--model ${{ inputs.confirm-model }}", self.text)

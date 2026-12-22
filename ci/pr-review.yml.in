@@ -28,7 +28,7 @@ on:
         type: string
         default: haiku
       confirm-model:
-        description: When the first review would approve, this model reviews again (silently) and must agree before any approval; empty = approve on the first review alone, except on a large PR, which is never approved on one review (empty or the same model as large-model = a second, independent pass on the large model), and except on an incremental review, which gets a second review on the first model
+        description: When the first review would approve, this model reviews again (silently) and must agree before any approval; empty = approve on the first review alone, except on a large PR, which is never approved on one review (empty or the same model as large-model = a second, independent pass on the large model), and except on an incremental review, which is never approved on one review (empty or the same as the first model = a second review on the first model)
         type: string
         default: sonnet
       large-model:
@@ -829,12 +829,13 @@ jobs:
           fi
           # The second review: when confirm-model names a different model, always (as before). A large PR is never approved on one
           # review: with confirm-model empty or the same as the first model, the second review runs on the first model (an independent
-          # second pass is still a second look). An incremental review with confirm-model empty also gets a second review, on the
-          # first model. The model it uses is an output, so the confirm steps, the approval and the logs agree.
+          # second pass is still a second look). An incremental review is never approved on one review: with confirm-model empty or
+          # the same as the first model, it gets a second review on the first model. The model it uses is an output, so the confirm
+          # steps, the approval and the logs agree.
           confirm=false; confirm_model="$CONFIRM_MODEL"
           if [ "$would" = true ]; then
             if [ -n "$CONFIRM_MODEL" ] && [ "$CONFIRM_MODEL" != "$FIRST_MODEL" ]; then confirm=true
-            elif [ "$TIER" = large ] || { [ -z "$CONFIRM_MODEL" ] && [ "$MODE" = incremental ]; }; then confirm=true; confirm_model="$FIRST_MODEL"; fi
+            elif [ "$TIER" = large ] || [ "$MODE" = incremental ]; then confirm=true; confirm_model="$FIRST_MODEL"; fi
           fi
           [ "$confirm" = true ] && echo "second review: $confirm_model (tier $TIER)"
           { echo "would=$would"; echo "confirm=$confirm"; echo "confirm_model=$confirm_model"; echo "complete=$complete"; } >> "$GITHUB_OUTPUT"
