@@ -123,6 +123,14 @@ class WorkflowTests(unittest.TestCase):
             if line.strip():
                 self.assertIn("          " + line + "\n", step)
 
+    def test_price_table_has_the_5_6_models_and_keeps_the_5_5_ones(self):
+        for line in ('elif ($m|test("sonnet-5-6")) then {i:2,o:10,c:0.10}',
+                     'elif ($m|test("opus-5-6")) then {i:4,o:20,c:0.20}',
+                     'elif ($m|test("sonnet-5-5")) then {i:2,o:10,c:0.10}',
+                     'elif ($m|test("opus-5-5")) then {i:4,o:20,c:0.20}'):
+            with self.subTest(line=line):
+                self.assertEqual(self.wf.count(line), 1)
+
 
 if __name__ == "__main__":
     unittest.main()

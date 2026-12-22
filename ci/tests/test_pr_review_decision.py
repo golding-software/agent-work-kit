@@ -86,8 +86,8 @@ def review(**kw):
 
 
 class DecideTests(Runner):
-    def decide(self, result, tier="normal", first="haiku", confirm="sonnet"):
-        env = {"RESULT": result, "CONFIRM_MODEL": confirm, "FIRST_MODEL": first, "TIER": tier, "NEVER": "",
+    def decide(self, result, tier="normal", first="haiku", confirm="sonnet", mode="full"):
+        env = {"RESULT": result, "CONFIRM_MODEL": confirm, "FIRST_MODEL": first, "TIER": tier, "MODE": mode, "NEVER": "",
                "ON_MINOR": "false", "MAXF": "-1", "NO_OPEN": "false", "MINOR_OK": "false", "THREADS": str(self.dir / "none.json")}
         return self.run_step("decide", env)[0]
 
@@ -115,6 +115,16 @@ class DecideTests(Runner):
         self.assertEqual((o["would"], o["confirm"]), ("true", "false"))
         o = self.decide(review(complete=True), first="sonnet", confirm="sonnet")
         self.assertEqual((o["would"], o["confirm"]), ("true", "false"))
+
+    def test_incremental_review_with_empty_confirm_model_is_confirmed_on_the_first_model(self):
+        # no confirm-model set: the second review runs on the review's own model, and reads the whole diff
+        o = self.decide(review(complete=True), first="haiku", confirm="", mode="incremental")
+        self.assertEqual((o["would"], o["confirm"], o["confirm_model"]), ("true", "true", "haiku"))
+
+    def test_incremental_review_with_the_same_confirm_model_is_confirmed_on_the_first_model(self):
+        # confirm-model equal to the first model counts as empty: the second review runs on that model
+        o = self.decide(review(complete=True), first="haiku", confirm="haiku", mode="incremental")
+        self.assertEqual((o["would"], o["confirm"], o["confirm_model"]), ("true", "true", "haiku"))
 
     def test_large_tier_always_confirms(self):
         # same model: a second pass on that model; empty: the same; different: that one
@@ -182,8 +192,10 @@ BOT = "github-actions[bot]"
 BASE_BOT, BASE_OTHER = "b" * 40, "c" * 40
 
 
-def comment(cid, login, body):
-    return {"id": cid, "user": {"login": login}, "body": body}
+def comment(cid, login, body, kind=None):
+    """A REST issue comment; the user's type is Bot for the workflow's [bot] account unless `kind` says otherwise."""
+    kind = kind or ("Bot" if login.endswith("[bot]") else "User")
+    return {"id": cid, "user": {"login": login, "type": kind}, "body": body}
 
 
 def state(cid, login, sha):
@@ -234,14 +246,19 @@ class GateTests(StateRunner):
                              ("incremental", BASE_BOT, "large", "sonnet", "full"), size)
             self.assertEqual(f"{o['lines']} {o['files']}", size)
 
-    def test_a_normal_pr_is_confirmed_on_the_same_range(self):
+    def test_a_normal_pr_second_review_reads_the_whole_diff(self):
+        # the first review is incremental; the second review reads the whole diff on every tier
         o = self.gate("20 3", state(1, BOT, BASE_BOT))
-        self.assertEqual((o["mode"], o["tier"], o["model"], o["confirm_mode"]), ("incremental", "normal", "haiku", "incremental"))
+        self.assertEqual((o["mode"], o["tier"], o["model"], o["confirm_mode"]), ("incremental", "normal", "haiku", "full"))
 
     def test_review_state_is_read_only_from_the_bots_comments(self):
-        for login in (BOT, "github-actions", "claude[bot]"):
-            o = self.gate("20 3", state(1, login, BASE_BOT), state(2, "someone", BASE_OTHER))
-            self.assertEqual(o["base"], BASE_BOT, login)
+        o = self.gate("20 3", state(1, BOT, BASE_BOT), state(2, "someone", BASE_OTHER))
+        self.assertEqual(o["base"], BASE_BOT)
+        for login in ("github-actions", "claude[bot]", "claude"):
+            o = self.gate("20 3", state(1, login, BASE_BOT))
+            self.assertEqual((o["mode"], o["base"]), ("full", ""), login)
+        o = self.gate("20 3", comment(1, BOT, f"<!-- pr-review:state sha={BASE_BOT} -->", kind="User"))
+        self.assertEqual((o["mode"], o["base"]), ("full", ""), "same login, type User")
         for other in (state(2, "someone", BASE_OTHER), state(2, "github-actions-x", BASE_OTHER),
                       {"id": 2, "user": None, "body": f"<!-- pr-review:state sha={BASE_OTHER} -->"},
                       comment(2, BOT, f"A summary that quotes <!-- pr-review:state sha={BASE_OTHER} -->")):
@@ -257,6 +274,9 @@ class RecordTests(StateRunner):
     def test_only_the_bots_state_comment_is_edited(self):
         log = self.record(state(11, BOT, BASE_BOT), state(12, "someone", BASE_OTHER),
                           comment(13, BOT, "A summary that quotes <!-- pr-review:state -->"))
+        self.assertEqual(log.split(), ["PATCH", "repos/o/r/issues/comments/11"])
+        # a state comment by another app is not the workflow's, even when it comes last in the listing
+        log = self.record(state(11, BOT, BASE_BOT), state(14, "claude[bot]", BASE_OTHER))
         self.assertEqual(log.split(), ["PATCH", "repos/o/r/issues/comments/11"])
         log = self.record(state(12, "someone", BASE_OTHER))
         self.assertEqual(log.split(), ["POST", "repos/o/r/issues/7/comments"])
@@ -338,6 +358,9 @@ class WorkflowTextTests(Runner):
 
     def test_background_tasks_are_off_for_both_claude_reviews(self):
         self.assertEqual(self.text.count("CLAUDE_CODE_DISABLE_BACKGROUND_TASKS: '1'"), 2)
+
+    def test_decide_step_passes_the_review_mode(self):
+        self.assertIn("          MODE: ${{ steps.gate.outputs.mode }}", step_lines(self.text, "Decide whether a second review must confirm"))
 
     def test_confirm_steps_use_the_model_the_decision_chose(self):
         self.assertNotIn("--model ${{ inputs.confirm-model }}", self.text)

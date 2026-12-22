@@ -28,7 +28,7 @@ on:
         type: string
         default: haiku
       confirm-model:
-        description: When the first review would approve, this model reviews again (silently) and must agree before any approval; empty = approve on the first review alone, except on a large PR, which is never approved on one review (empty or the same model as large-model = a second, independent pass on the large model)
+        description: When the first review would approve, this model reviews again (silently) and must agree before any approval; empty = approve on the first review alone, except on a large PR, which is never approved on one review (empty or the same model as large-model = a second, independent pass on the large model), and except on an incremental review, which is never approved on one review (empty or the same as the first model = a second review on the first model)
         type: string
         default: sonnet
       large-model:
@@ -245,8 +245,8 @@ jobs:
                 base=$(grep -oE '[0-9a-f]{40}' "$RUNNER_TEMP/shadowstate/sha" 2>/dev/null | head -1 || true)
               fi
             else
-              # only the bot's own state comment counts (the same authors as ci/threads_settled.py)
-              base=$(gh api "repos/$GITHUB_REPOSITORY/issues/$PR_NUMBER/comments" --paginate --jq '.[] | select((.user.login // "") | test("^(claude|github-actions)(\\[bot\\])?$")) | select((.body // "") | startswith("<!-- pr-review:state sha=")) | .body' 2>/dev/null | grep -oE 'sha=[0-9a-f]{40}' | tail -1 | cut -d= -f2 || true)
+              # only the bot's own state comment counts: the workflow token's account (REST login github-actions[bot], type Bot)
+              base=$(gh api "repos/$GITHUB_REPOSITORY/issues/$PR_NUMBER/comments" --paginate --jq '.[] | select((.user.login // "") == "github-actions[bot]" and (.user.type // "") == "Bot") | select((.body // "") | startswith("<!-- pr-review:state sha=")) | .body' 2>/dev/null | grep -oE 'sha=[0-9a-f]{40}' | tail -1 | cut -d= -f2 || true)
             fi
             if [ -n "$base" ] && [ "$(gh api "repos/$GITHUB_REPOSITORY/compare/$base...$HEAD_SHA" --jq .status 2>/dev/null || true)" = ahead ] \
                && gh api "repos/$GITHUB_REPOSITORY/compare/$base...$HEAD_SHA" -H "Accept: application/vnd.github.diff" > "$RUNNER_TEMP/incremental.diff" 2>/dev/null \
@@ -299,9 +299,8 @@ jobs:
           if { [ "$LARGE_LINES" -gt 0 ] && [ "$lines" -ge "$LARGE_LINES" ]; } || { [ "$LARGE_FILES" -gt 0 ] && [ "$files" -ge "$LARGE_FILES" ]; }; then tier=large; model="$LARGE_MODEL"; fi
           echo "PR size: $lines changed lines in $files files -> $tier tier, $model"
           { echo "tier=$tier"; echo "model=$model"; echo "lines=$lines"; echo "files=$files"; } >> "$GITHUB_OUTPUT"
-          # A large PR's second review reads the whole diff, also on an incremental push.
-          confirm_mode="$mode"; if [ "$tier" = large ]; then confirm_mode=full; fi
-          echo "confirm_mode=$confirm_mode" >> "$GITHUB_OUTPUT"
+          # The second review always reads the whole diff, also on an incremental push, on every tier.
+          echo "confirm_mode=full" >> "$GITHUB_OUTPUT"
           if [ "$tier" = large ]; then
             agents=$(jq -cn --arg m "$READER_MODEL" '{"context-reader": {
               description: "Read-only context gatherer for a PR review. Give it ONE bounded question about the codebase (where a function is called and how, which tests cover a file, what a long file or migration does) and it returns facts with file:line. It never judges correctness.",
@@ -792,6 +791,7 @@ jobs:
           CONFIRM_MODEL: ${{ inputs.confirm-model }}
           FIRST_MODEL: ${{ steps.gate.outputs.model }}
           TIER: ${{ steps.gate.outputs.tier }}
+          MODE: ${{ steps.gate.outputs.mode }}
           NEVER: ${{ inputs.never-approve-paths }}
           ON_MINOR: ${{ inputs.approve-on-minor }}
           MAXF: ${{ inputs.approve-max-findings }}
@@ -829,11 +829,13 @@ jobs:
           fi
           # The second review: when confirm-model names a different model, always (as before). A large PR is never approved on one
           # review: with confirm-model empty or the same as the first model, the second review runs on the first model (an independent
-          # second pass is still a second look). The model it uses is an output, so the confirm steps, the approval and the logs agree.
+          # second pass is still a second look). An incremental review is never approved on one review: with confirm-model empty or
+          # the same as the first model, it gets a second review on the first model. The model it uses is an output, so the confirm
+          # steps, the approval and the logs agree.
           confirm=false; confirm_model="$CONFIRM_MODEL"
           if [ "$would" = true ]; then
             if [ -n "$CONFIRM_MODEL" ] && [ "$CONFIRM_MODEL" != "$FIRST_MODEL" ]; then confirm=true
-            elif [ "$TIER" = large ]; then confirm=true; confirm_model="$FIRST_MODEL"; fi
+            elif [ "$TIER" = large ] || [ "$MODE" = incremental ]; then confirm=true; confirm_model="$FIRST_MODEL"; fi
           fi
           [ "$confirm" = true ] && echo "second review: $confirm_model (tier $TIER)"
           { echo "would=$would"; echo "confirm=$confirm"; echo "confirm_model=$confirm_model"; echo "complete=$complete"; } >> "$GITHUB_OUTPUT"
@@ -941,6 +943,8 @@ jobs:
             [ -s "$f" ] || continue
             line=$(jq -r '
               def price($m): if ($m|test("haiku-5-5")) then {i:0.10,o:0.50,c:0.01}
+                elif ($m|test("sonnet-5-6")) then {i:2,o:10,c:0.10}
+                elif ($m|test("opus-5-6")) then {i:4,o:20,c:0.20}
                 elif ($m|test("sonnet-5-5")) then {i:2,o:10,c:0.10}
                 elif ($m|test("opus-5-5")) then {i:4,o:20,c:0.20}
                 elif ($m|test("fable-5-2")) then {i:8,o:40,c:0.20} else null end;
@@ -1213,7 +1217,7 @@ jobs:
         run: |
           body="<!-- pr-review:state sha=$HEAD_SHA -->
           _PR review: last reviewed commit \`${HEAD_SHA:0:7}\`. This comment is kept by the review workflow and edited on every reviewed push._"
-          cid=$(gh api "repos/$GITHUB_REPOSITORY/issues/$PR_NUMBER/comments" --paginate --jq '.[] | select((.user.login // "") | test("^(claude|github-actions)(\\[bot\\])?$")) | select((.body // "") | startswith("<!-- pr-review:state sha=")) | .id' | tail -1)
+          cid=$(gh api "repos/$GITHUB_REPOSITORY/issues/$PR_NUMBER/comments" --paginate --jq '.[] | select((.user.login // "") == "github-actions[bot]" and (.user.type // "") == "Bot") | select((.body // "") | startswith("<!-- pr-review:state sha=")) | .id' | tail -1)
           if [ -n "$cid" ]; then gh api -X PATCH "repos/$GITHUB_REPOSITORY/issues/comments/$cid" -f body="$body" >/dev/null
           else gh api -X POST "repos/$GITHUB_REPOSITORY/issues/$PR_NUMBER/comments" -f body="$body" >/dev/null; fi
           echo "recorded ${HEAD_SHA:0:7} as the last reviewed commit"
