@@ -194,7 +194,10 @@ def unquote_path(p):
 def diff_right_lines(diff):
     """{path: set of new-file line numbers a review comment may sit on (added and context lines)}."""
     lines, path, old_left, new_left, right = {}, None, 0, 0, 0
-    for row in diff.splitlines():
+    rows = diff.split("\n")                      # git ends a row at "\n" only; splitlines also breaks on
+    if rows and rows[-1] == "":                  # a form feed, a lone "\r" and U+2028 inside a line
+        rows.pop()
+    for row in rows:
         if old_left > 0 or new_left > 0:          # inside a hunk: count lines, never parse headers
             if row.startswith("\\"):
                 continue
