@@ -22,15 +22,15 @@ repository's own `.github/pr-review/rubric.md` replaces the built-in rubric.
 **Models: a cascade** (caller settings). `model` (Haiku) reviews every PR below the large tier and
 posts the comments. Only when it would approve does `confirm-model` (Sonnet) review the PR again,
 silently, and the approval needs both; if Sonnet disagrees, its summary is posted instead. A PR of at
-least `large-min-lines` (400) or `large-min-files` (15) is reviewed by `large-model` (Sonnet) with a
-read-only `context-reader` subagent on `reader-model` (Haiku) for bulk reading. The size is that of the
+least `large-min-lines` (400) or `large-min-files` (15) is reviewed by `large-model` (Sonnet); the
+`reader-model` input is still accepted but no longer used (v1.4.0). The size is that of the
 whole PR, so a small push to a large PR stays in the large tier, and its second review reads the whole
 diff, not only the new commits. Every second review reads the whole diff, on every tier. **A large PR is never
 approved on one review**: when `confirm-model` is empty or the same as `large-model`, the second review
 runs on `large-model` (an independent second pass); a second review that cannot run means no approval.
 An incremental review (a push to a PR already reviewed) is never approved on one review: with `confirm-model` empty or the
 same as the first model, it gets a second review on the model that made the first one.
-`max-budget-usd` caps each review's spend (default US$5).
+`max-budget-usd` caps the spend of each model call (default US$5); a PR reviewed in several parts has one call per part and one to join them.
 
 **An unfinished review is never approved** (v1.3.0). Every review's result carries a required boolean
 `complete`: true only if the reviewer read the whole change (every changed file) and finished every step;
@@ -42,6 +42,25 @@ after a turn-cap overshoot counts only if it says `complete: true`. On the `clau
 with `CLAUDE_CODE_DISABLE_BACKGROUND_TASKS=1`, so subagents run in the foreground and the run cannot end
 before they report; the `api` engine also forces `complete` to false when its turn or budget limit cut the
 review short.
+
+**A PR of any size is reviewed** (v1.4.0). The workflow, not the model, cuts the diff into parts of at most 60,000
+characters (whole files first, then hunks, then the lines of a long hunk: [`ci/chunks.py`](../../../ci/chunks.py)) and proves,
+before any model call, that every character of the diff is in exactly one part. Each part is reviewed by its own call
+(four at a time, one retry), and a last call joins them: the ticket-scope table and the findings no single part could
+see ([`ci/chunked_review.py`](../../../ci/chunked_review.py)). The workflow itself de-duplicates and counts the findings,
+decides the verdict from the counts and writes the summary, so the text cannot contradict the counts; an earlier thread
+still open and not minor counts as a major. A PR that fits in one part costs one call, as before. The review is
+`complete` only when the proof passed, every part came back valid and complete, and the joining call finished;
+otherwise the summary names the parts and files that were not reviewed, and the PR is not approved. A diff GitHub
+refuses to serve is computed from the merge base with git; if that fails too, the review fails instead of running on an
+empty diff. `timeout-minutes` (default 90) bounds the job: the review stops starting calls when its share of the time
+is used and reports what is left. `max-turns` and `max-budget-usd` apply to each call.
+
+On the `claude` engine each call is the Claude Code CLI in print mode, able only to read the checkout: an empty working
+folder and an empty config folder outside it; no hooks, MCP servers, slash commands or project settings from the PR;
+three read tools (Read, Grep, Glob) with one allow rule for the checkout and `.git` refused; and an environment that
+holds one credential and no GitHub token. The workflow posts the inline comments itself (at most 10, as one review from
+`github-actions[bot]`), as on the `api` engine.
 
 **Cost controls** (caller settings). `effort` (default `medium`) and `max-turns` (default 30) bound each
 review; `trivial-push-lines` (default 0 = off) skips re-reviewing a push of fewer changed lines than that
@@ -67,7 +86,7 @@ key; a subscription OAuth token does not work) and `approval-identity: github-to
   the diff, the ticket, the PR text and the earlier threads in its first message (cached, with every later turn), and posts what
   it returns: the summary as usual, the inline comments as one review from `github-actions[bot]`, checked against the diff first
   (a comment off the diff moves into the summary). The severity label that leads each comment is written by the workflow.
-- The large tier uses `large-model` with the same tools; there is no `context-reader` subagent. `first-review-loads-claude-md`
+- The large tier uses `large-model` with the same tools. For a PR that fits in one part, `first-review-loads-claude-md`
   and `confirm-loads-claude-md` put the root `CLAUDE.md`, `.claude/CLAUDE.md` and `AGENTS.md` into the cached first message.
 - `max-turns` counts API calls; at the limit the tools close and the model gets two more calls to return its result.
   `max-budget-usd` is checked after every call from the token counts at list price (Haiku 5.5's long-prompt price above 100K

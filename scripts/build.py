@@ -183,13 +183,17 @@ def build_workflow():
     rubric = (SKILLS / "review-pr" / "rubric.md").read_text()
     if "RUBRIC_EOF" in rubric:
         errors.append("rubric.md must not contain the line RUBRIC_EOF")
-    # engine: api. The reviewer script and its hash-pinned requirements go into the workflow as heredocs, so the caller
-    # needs nothing from this repository at run time. Inside a `run:` block, `${{` would be read as an expression.
+    # The reviewer (three modules that end up in one folder) and engine api's hash-pinned requirements go into the workflow
+    # as heredocs, so the caller needs nothing from this repository at run time. Inside a `run:` block, `${{` would be read
+    # as an expression.
+    chunked = (ROOT / "ci" / "chunked_review.py").read_text()
+    chunks = (ROOT / "ci" / "chunks.py").read_text()
     api = (ROOT / "ci" / "api_review.py").read_text()
     reqs = (ROOT / "ci" / "api-review-requirements.txt").read_text()
     # The cost line that ends the summary comment (cost-in-comment): standard library, run after the review.
     cost = (ROOT / "ci" / "cost_comment.py").read_text()
-    for name, text, eof in (("ci/api_review.py", api, "PY_EOF"), ("ci/api-review-requirements.txt", reqs, "REQ_EOF"),
+    for name, text, eof in (("ci/chunked_review.py", chunked, "CHUNKED_EOF"), ("ci/chunks.py", chunks, "CHUNKS_EOF"),
+                            ("ci/api_review.py", api, "PY_EOF"), ("ci/api-review-requirements.txt", reqs, "REQ_EOF"),
                             ("ci/cost_comment.py", cost, "COST_EOF")):
         if eof in text:
             errors.append(f"{name} must not contain {eof}")
@@ -200,6 +204,7 @@ def build_workflow():
     if loose or "--hash=sha256:" not in reqs:
         errors.append(f"ci/api-review-requirements.txt must pin every package with == and its hashes ({loose[:3]})")
     return (tpl.replace("@@FETCH_TICKET@@", indent(script)).replace("@@RUBRIC@@", indent(rubric))
+            .replace("@@CHUNKED_REVIEW@@", indent(chunked)).replace("@@CHUNKS@@", indent(chunks))
             .replace("@@API_REVIEW@@", indent(api)).replace("@@API_REQUIREMENTS@@", indent(reqs))
             .replace("@@COST_COMMENT@@", indent(cost)))
 
