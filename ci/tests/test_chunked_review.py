@@ -229,6 +229,14 @@ class TriesTests(Base):
                 for text in ("First problem.", "Second problem."):
                     self.assertIn(text, res.out["report"])
 
+    def test_a_second_try_does_not_repeat_a_finding_in_other_words(self):
+        a, again = finding(line=2, body="First problem."), finding(line=2, body="The first problem, reworded.")
+        worse = finding(severity="blocker", line=2, body="It is worse than that.")
+        res = self.two_tries(lambda c: reply(c, [a], complete=False), lambda c: reply(c, [again, worse]))
+        self.assertEqual((res.out["findings"], res.out["blockers"]), (2, 1))
+        self.assertNotIn("reworded", res.out["report"])
+        self.assertIn("It is worse than that.", res.out["report"])
+
     def test_a_partial_answer_resolves_no_thread(self):
         res = self.two_tries(lambda c: reply(c, resolved=["PRRT_a"], complete=False),
                              lambda c: cr.failed("error_api", "rejected"), threads=[thread("PRRT_a", "src/a.py")])
@@ -403,6 +411,21 @@ class OutputTests(Base):
         self.assertEqual(res.comments["commit_id"], SHA)
         self.assertEqual(res.out["comments"][0], {"path": "src/a.py", "line": 1, "side": "RIGHT", "body": "**minor:** Row 1 is wrong."})
         self.assertNotIn(900, [c["line"] for c in res.out["comments"]])
+
+    def test_the_join_does_not_repeat_a_finding_of_a_part(self):
+        def answer(c):
+            if c["label"] == "join":
+                return reply(c, [finding("major", "src/a.py", 3, "The same trouble in other words."),   # a repeat: dropped
+                                 finding("blocker", "src/b.py", 3, "Worse than the part said."),        # more severe: kept
+                                 finding("major", "src/c.py", 0, "Two parts disagree.")])               # about no line: kept
+            number = c["label"].split()[1].split("/")[0]
+            return reply(c, [finding("major", f"src/{'abc'[int(number) - 1]}.py", 3, f"Trouble of part {number}.")])
+        res = self.run_main(THREE, Fake(answer), extra=PARTS)
+        self.assertEqual((res.rc, res.out["findings"], res.out["blockers"], res.out["majors"]), (0, 5, 1, 4))
+        self.assertNotIn("The same trouble in other words.", res.out["report"])
+        for text in ("Worse than the part said.", "Two parts disagree.", "Trouble of part 1."):
+            self.assertIn(text, res.out["report"])
+        self.assertEqual(sum(c["path"] == "src/a.py" for c in res.comments["comments"]), 1)
 
     def test_a_join_that_fails_twice_keeps_the_findings_of_the_parts(self):
         def answer(c):

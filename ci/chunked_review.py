@@ -262,6 +262,17 @@ def valid(out, kind, ids):
             "complete": out.get("complete") is True, "scope": text("scope", SCOPE_MAX), "overview": text("overview", OVERVIEW_MAX)}
 
 
+def fresh(later, earlier):
+    """The findings of a later call (a second try of a part, the joining call) that an earlier call did not already
+    report. One on a line that already has a finding is the same finding in other words (models repeat them, whatever
+    the task says), so it is dropped, unless it is more severe than every finding there: nothing more severe is lost."""
+    rank, top = {s: i for i, s in enumerate(SEVERITIES)}, {}
+    for f in earlier:
+        if f["line"] > 0:
+            top[(f["path"], f["line"])] = min(top.get((f["path"], f["line"]), len(rank)), rank[f["severity"]])
+    return [f for f in later if f["line"] <= 0 or rank[f["severity"]] < top.get((f["path"], f["line"]), len(rank))]
+
+
 def dedupe(findings):
     """One finding per (file, line, start of the text), at its highest severity; blockers first."""
     rank = {s: i for i, s in enumerate(SEVERITIES)}
@@ -598,14 +609,14 @@ def run(a, backend, stats, redact, now=time.monotonic):
             if res is None:
                 errors.append((r["subtype"], str(r["error"] or "")))
                 continue
-            found += res["findings"]
+            found += fresh(res["findings"], found)
             if best is None or res["complete"]:
                 best = res
             if res["complete"]:
                 break
             errors.append(("incomplete", "the model said it did not read the whole part"))
         if best is not None:
-            # Every valid try's findings count: one more finding can never approve wrongly, and dedupe() drops the repeats.
+            # Every valid try's findings count: one more finding can never approve wrongly; fresh() and dedupe() drop the repeats.
             # A thread is settled only by an answer that read all of its part.
             best = {**best, "findings": found, "resolved": best["resolved"] if best["complete"] else []}
         return best, errors
@@ -637,7 +648,7 @@ def run(a, backend, stats, redact, now=time.monotonic):
         errors += errs
         if best is not None:
             scope, overview, joined = best["scope"], best["overview"], best["complete"]
-            findings += [{**f, "part": "join"} for f in best["findings"]]
+            findings += [{**f, "part": "join"} for f in fresh(best["findings"], findings)]
             resolved |= set(best["resolved"])
 
     findings = dedupe(findings)
