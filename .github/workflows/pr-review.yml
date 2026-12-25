@@ -395,15 +395,19 @@ jobs:
         run: |
           if [ "$SHADOW" = true ]; then echo '[]' > "$OUT"; echo "open=0" >> "$GITHUB_OUTPUT"; echo "shadow: earlier threads are not triaged"; exit 0; fi
           owner="${GITHUB_REPOSITORY%%/*}"; repo="${GITHUB_REPOSITORY##*/}"
-          gh api graphql --paginate -f query='query($o:String!,$r:String!,$n:Int!,$endCursor:String){repository(owner:$o,name:$r){pullRequest(number:$n){reviewThreads(first:100,after:$endCursor){pageInfo{hasNextPage endCursor} nodes{id isResolved isOutdated path line comments(first:8){nodes{author{login} body url}} last:comments(last:1){nodes{author{login} body}}}}}}}' \
-            -f o="$owner" -f r="$repo" -F n="$PR_NUMBER" 2>/dev/null \
-            | jq -s 'def minor: ([(. // "") | ascii_downcase | ltrimstr(" ") | capture("^\\*\\*(?<l>[^*]{1,40})\\*\\*")][0].l // "") as $l | ($l | test("minor|question|nit")) and ($l | test("blocker|major") | not); [.[].data.repository.pullRequest.reviewThreads.nodes[]? | select(.isResolved|not)
+          # Every page, or the step fails: a partial list would hide earlier findings from the reviewer and the count.
+          unread() { echo "::error title=Review threads unread::could not read every review thread of the PR; re-run the job"; exit 1; }
+          pages=$(gh api graphql --paginate -f query='query($o:String!,$r:String!,$n:Int!,$endCursor:String){repository(owner:$o,name:$r){pullRequest(number:$n){reviewThreads(first:100,after:$endCursor){pageInfo{hasNextPage endCursor} nodes{id isResolved isOutdated path line comments(first:8){nodes{author{login} body url}} last:comments(last:1){nodes{author{login} body}}}}}}}' \
+            -f o="$owner" -f r="$repo" -F n="$PR_NUMBER") || unread
+          jq -s 'def minor: ([(. // "") | ascii_downcase | ltrimstr(" ") | capture("^\\*\\*(?<l>[^*]{1,40})\\*\\*")][0].l // "") as $l | ($l | test("minor|question|nit")) and ($l | test("blocker|major") | not);
+                   if length == 0 or any(.[]; (.data.repository.pullRequest.reviewThreads.nodes | type) != "array") or .[-1].data.repository.pullRequest.reviewThreads.pageInfo.hasNextPage != false
+                   then error("the thread list is not whole") else . end
+                   | [.[].data.repository.pullRequest.reviewThreads.nodes[] | select(.isResolved|not)
                    | select((.comments.nodes[0].author.login // "") | test("^(claude|github-actions)(\\[bot\\])?$"))
                    | select(((.last.nodes[0].author.login // "") | test("^(claude|github-actions)(\\[bot\\])?$")) and ((.last.nodes[0].body // "") | contains("<!-- pr-review:fixed")) | not)
                    | {id, path, line, outdated: .isOutdated, minor: (.comments.nodes[0].body | minor), url: .comments.nodes[0].url,
                       comment: (.comments.nodes[0].body | .[0:400]),
-                       replies: [.comments.nodes[1:][]? | {by: (.author.login // "?"), text: (.body | .[0:400])}]}]' > "$OUT" 2>/dev/null || echo '[]' > "$OUT"
-          [ -s "$OUT" ] || echo '[]' > "$OUT"
+                       replies: [.comments.nodes[1:][]? | {by: (.author.login // "?"), text: (.body | .[0:400])}]}]' <<<"$pages" > "$OUT" || unread
           # A thread is "gone" when it is outdated (its code changed) and its file is no longer part of the PR (deleted or reverted):
           # nothing is left to fix, so the workflow resolves it itself and it does not block approval.
           if [ -s "$RUNNER_TEMP/changed.txt" ]; then

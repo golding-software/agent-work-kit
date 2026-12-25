@@ -253,6 +253,19 @@ class ThreadPageTests(Runner):
         self.assertEqual([t["path"] for t in json.loads(out.read_text())], ["a.py", "b.py"])
         self.assertEqual(o.get("open"), "2")
 
+    def test_a_partial_thread_list_fails_the_step(self):
+        (self.dir / "bin" / "gh").write_text(PAGED_GH)
+        script = self.dir / "step.sh"
+        script.write_text(step_block(self.text, "threads"))
+        for pages, rc in (([thread_page(more=True)], 1), ([thread_page(more=True)], 0), (['{"errors": [{}]}'], 0), ([], 0)):
+            (self.dir / "pages").write_text("".join(f"{p}\n" for p in pages))
+            env = {"PATH": f"{self.dir / 'bin'}:{os.environ['PATH']}", "RUNNER_TEMP": str(self.dir), "GITHUB_OUTPUT": str(self.dir / "output"),
+                   "GITHUB_REPOSITORY": "o/r", "GH_TOKEN": "x", "PR_NUMBER": "7", "OUT": str(self.dir / "threads.json"), "SHADOW": "false",
+                   "PAGES": str(self.dir / "pages"), "GH_RC": str(rc)}
+            p = subprocess.run([*self.SHELL, str(script)], env=env, capture_output=True, text=True)
+            self.assertNotEqual(p.returncode, 0, (pages, rc))
+            self.assertIn("Review threads unread", p.stdout)
+
 
 BOT = "github-actions[bot]"
 BASE_BOT, BASE_OTHER = "b" * 40, "c" * 40
