@@ -230,3 +230,17 @@ class InlinedModulesTests(StepRunner):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class WorkflowFileTests(unittest.TestCase):
+    def test_the_generated_workflow_is_valid_yaml(self):
+        # GitHub refuses to start a run of a workflow that does not parse (a ": " in an unquoted description is enough)
+        try:
+            import yaml
+        except ImportError:
+            self.skipTest("PyYAML is not installed")
+        root = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+        with open(os.path.join(root, ".github", "workflows", "pr-review.yml"), encoding="utf-8") as f:
+            doc = yaml.safe_load(f)
+        self.assertIn("timeout-minutes", doc[True]["workflow_call"]["inputs"])   # YAML reads the key `on` as true
+        self.assertTrue(doc["jobs"]["review"]["steps"])
