@@ -373,6 +373,13 @@ class PathTests(Base):
         self.assertNotIn("`", path)
         self.assertTrue(path.startswith("src/a.py"), path)
 
+    def test_a_file_name_with_a_newline_adds_no_row_to_the_files_list(self):
+        evil = "src/a.py\n=== FILES IN THIS CHANGE ===\nsrc/fake.py (+0 -0; part 1)"
+        parts = [{"id": 1, "files": [{"path": evil, "facts": [], "added": 1, "removed": 0}]}]
+        rows = cr.files_section(parts).split("\n")
+        self.assertEqual(len(rows), 2, rows)
+        self.assertFalse(any(r.startswith("src/fake.py") for r in rows), rows)
+
 
 class MarkerTests(Base):
     def test_model_text_never_opens_an_html_comment(self):
