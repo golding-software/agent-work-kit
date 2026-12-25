@@ -53,7 +53,8 @@ class Runner(unittest.TestCase):
         gh.write_text('#!/bin/bash\n'
                       'case "$1 $2" in\n'
                       '  "pr view") echo "$HEAD_SHA" ;;\n'
-                      '  "pr comment") echo "$*" >> "$GH_LOG" ;;\n'
+                      '  "pr comment") echo "$*" >> "$GH_LOG"\n'
+                      '    while [ $# -gt 0 ]; do [ "$1" = --body-file ] && cat "$2" >> "$GH_LOG"; shift; done ;;\n'
                       'esac\n')
         gh.chmod(gh.stat().st_mode | stat.S_IEXEC)
 
@@ -143,7 +144,9 @@ class DecideTests(Runner):
 class FinalTests(Runner):
     def final(self, first, second="", confirmed_by="", confirm=None):
         confirm = bool(confirmed_by) if confirm is None else confirm
-        env = {"GH_TOKEN": "x", "PR_NUMBER": "7", "FIRST": first, "SECOND": second, "CONFIRMED_BY": confirmed_by,
+        f = self.dir / "confirm.json"
+        f.write_text(second)
+        env = {"GH_TOKEN": "x", "PR_NUMBER": "7", "FIRST": first, "SECOND_FILE": str(f) if second else "", "CONFIRMED_BY": confirmed_by,
                "CONFIRM": "true" if confirm else "false",
                "ON_MINOR": "false", "MAXF": "-1", "NO_OPEN": "false", "MINOR_OK": "false", "SHADOW": "false"}
         return self.run_step("final", env)
@@ -188,6 +191,82 @@ class FinalTests(Runner):
         self.assertEqual((o.get("approve"), o.get("confirmed_by")), ("true", ""))
 
 
+def open_thread(path, body="**major** wrong"):
+    said = {"author": {"login": "github-actions"}, "body": body, "url": f"https://x/{path}"}
+    return {"id": "PRRT_" + path.replace(".", "_"), "isResolved": False, "isOutdated": False, "path": path, "line": 3,
+            "comments": {"nodes": [said]}, "last": {"nodes": [said]}}
+
+
+def thread_page(nodes=(), more=False):
+    info = {"hasNextPage": more, "endCursor": "c1"}
+    return json.dumps({"data": {"repository": {"pullRequest": {"reviewThreads": {"pageInfo": info, "nodes": list(nodes)}}}}})
+
+
+# `gh api graphql --paginate` prints one document for each page. Without --paginate or the cursor this gh refuses.
+PAGED_GH = r"""#!/bin/bash
+case "$1 $2" in
+  "pr view") echo "$HEAD_SHA" ;;
+  "api graphql")
+    case "$*" in *--paginate*'$endCursor:String'*'after:$endCursor'*'pageInfo{hasNextPage endCursor}'*) ;; *) exit 9 ;; esac
+    cat "$PAGES"; exit "${GH_RC:-0}" ;;
+esac
+"""
+
+
+class ThreadPageTests(Runner):
+    """The thread list is read to its last page, and a list that is not whole never approves."""
+
+    def final(self, *pages, rc=0):
+        (self.dir / "bin" / "gh").write_text(PAGED_GH)
+        (self.dir / "pages").write_text("".join(f"{p}\n" for p in pages))
+        env = {"GH_TOKEN": "x", "PR_NUMBER": "7", "FIRST": review(complete=True), "SECOND_FILE": "", "CONFIRMED_BY": "",
+               "CONFIRM": "false", "ON_MINOR": "false", "MAXF": "-1", "NO_OPEN": "true", "MINOR_OK": "false", "SHADOW": "false",
+               "PAGES": str(self.dir / "pages"), "GH_RC": str(rc)}
+        o, log, _ = self.run_step("final", env)
+        return o.get("approve"), log
+
+    def test_an_open_thread_on_a_later_page_blocks(self):
+        approve, log = self.final(thread_page(more=True), thread_page([open_thread("b.py")]))
+        self.assertEqual(approve, "false")
+        self.assertIn("1 earlier review thread(s) of the bot are still open", log)
+
+    def test_every_page_clean_approves(self):
+        self.assertEqual(self.final(thread_page(more=True), thread_page())[0], "true")
+
+    def test_a_list_that_is_not_whole_never_approves(self):
+        for pages, rc in (((thread_page(more=True),), 0),                    # a next page that was never read
+                          ((thread_page(more=True),), 1),                    # the second call failed
+                          ((thread_page(),), 1),
+                          ((thread_page(more=True), '{"errors": [{}]}'), 0),
+                          (('{"errors": [{}]}', thread_page()), 0),
+                          ((), 0)):
+            approve, log = self.final(*pages, rc=rc)
+            self.assertEqual(approve, "false", (pages, rc))
+            self.assertIn("could not read the open review threads", log)
+
+    def test_the_reviewer_gets_the_threads_of_every_page(self):
+        (self.dir / "bin" / "gh").write_text(PAGED_GH)
+        (self.dir / "pages").write_text(thread_page([open_thread("a.py")], more=True) + "\n" + thread_page([open_thread("b.py")]) + "\n")
+        out = self.dir / "threads.json"
+        o, _, _ = self.run_step("threads", {"GH_TOKEN": "x", "PR_NUMBER": "7", "OUT": str(out), "SHADOW": "false",
+                                            "PAGES": str(self.dir / "pages")})
+        self.assertEqual([t["path"] for t in json.loads(out.read_text())], ["a.py", "b.py"])
+        self.assertEqual(o.get("open"), "2")
+
+    def test_a_partial_thread_list_fails_the_step(self):
+        (self.dir / "bin" / "gh").write_text(PAGED_GH)
+        script = self.dir / "step.sh"
+        script.write_text(step_block(self.text, "threads"))
+        for pages, rc in (([thread_page(more=True)], 1), ([thread_page(more=True)], 0), (['{"errors": [{}]}'], 0), ([], 0)):
+            (self.dir / "pages").write_text("".join(f"{p}\n" for p in pages))
+            env = {"PATH": f"{self.dir / 'bin'}:{os.environ['PATH']}", "RUNNER_TEMP": str(self.dir), "GITHUB_OUTPUT": str(self.dir / "output"),
+                   "GITHUB_REPOSITORY": "o/r", "GH_TOKEN": "x", "PR_NUMBER": "7", "OUT": str(self.dir / "threads.json"), "SHADOW": "false",
+                   "PAGES": str(self.dir / "pages"), "GH_RC": str(rc)}
+            p = subprocess.run([*self.SHELL, str(script)], env=env, capture_output=True, text=True)
+            self.assertNotEqual(p.returncode, 0, (pages, rc))
+            self.assertIn("Review threads unread", p.stdout)
+
+
 BOT = "github-actions[bot]"
 BASE_BOT, BASE_OTHER = "b" * 40, "c" * 40
 
@@ -215,9 +294,10 @@ case "$args" in
   *"-X PATCH"*|*"-X POST"*) echo "$3 $4" >> "$GH_LOG" ;;
   *"/issues/7/comments"*) jq -r "$filter" "$COMMENTS" ;;
   "pr view"*isDraft*) echo false ;;
+  "pr view"*"--json changedFiles "*) echo 1 ;;
   "pr view"*changedFiles*) echo "$PR_SIZE" ;;
   "pr diff"*) echo src/a.py ;;
-  *"/pulls/7/files"*) ;;
+  *"/pulls/7/files"*) echo '[{"filename":"src/a.py"}]' | jq -r "$filter" ;;
   *"/compare/"*"--jq .status"*) echo ahead ;;
   *"/compare/"*"vnd.github.diff"*) printf 'diff --git a/src/a.py b/src/a.py\n+one line\n' ;;
   *"/compare/"*) echo "$HEAD_SHA 1" ;;
@@ -236,7 +316,7 @@ class GateTests(StateRunner):
                 "AUTHOR_TYPE": "User", "CALLER": ".github/workflows/review.yml", "EVENT_ACTION": "synchronize",
                 "TRIVIAL": "0", "BEFORE_SHA": "", "AFTER_SHA": SHA, "LABELS": "", "EFFORT": "medium", "EFFORT_PUSH": "",
                 "INCREMENTAL": "true", "SHADOW": "false", "MODEL": "haiku", "LARGE_MODEL": "sonnet", "LARGE_LINES": "400",
-                "LARGE_FILES": "15", "READER_MODEL": "haiku", "PR_SIZE": size, "COMMENTS": self.comments(*comments)}
+                "LARGE_FILES": "15", "PR_SIZE": size, "COMMENTS": self.comments(*comments)}
         return self.run_step("gate", {**base, **env})[0]
 
     def test_a_large_pr_stays_large_on_a_small_push(self):
@@ -286,9 +366,7 @@ class GuardTests(Runner):
     """The conditions around the scripts, which no script test reaches: pinned as whole lines."""
     IFS = {
         "Confirm with a second review":
-            "steps.decide.outputs.confirm == 'true' && inputs.engine == 'claude'",
-        "Confirm with a second review (engine api)":
-            "steps.decide.outputs.confirm == 'true' && inputs.engine == 'api'",
+            "steps.decide.outputs.confirm == 'true'",
         "Prepare the thread resolution":
             "steps.reviewed.outputs.ok == 'true' && steps.reviewed.outputs.complete == 'true' && steps.gate.outputs.skip != 'true' && !inputs.shadow",
         "Final decision":
@@ -312,52 +390,84 @@ class GuardTests(Runner):
         self.assertIn("          CONFIRM: ${{ steps.decide.outputs.confirm }}", step_lines(self.text, "Final decision"))
 
     def test_the_second_review_takes_its_range_from_confirm_mode(self):
-        for name in ("Confirm with a second review", "Confirm with a second review (engine api)"):
-            step = "\n".join(step_lines(self.text, name))
-            self.assertIn("MODE: ${{ steps.gate.outputs.confirm_mode }}", step, name)
-            self.assertNotIn("steps.gate.outputs.mode", step, name)
+        step = "\n".join(step_lines(self.text, "Confirm with a second review"))
+        self.assertIn("MODE: ${{ steps.gate.outputs.confirm_mode }}", step)
+        self.assertNotIn("steps.gate.outputs.mode", step)
 
 
-class RecoverAndSummaryTests(Runner):
-    def recover(self, structured):
-        f = self.dir / "exec.json"
-        f.write_text(json.dumps([{"type": "result", "subtype": "success", "is_error": False, "structured_output": structured}]))
-        o, out, _ = self.run_step("recover", {"F": str(f)})
-        return json.loads(o["result"]) if "result" in o else None, out
-
-    def test_recovered_result_counts_as_complete_only_when_it_says_so(self):
-        res, _ = self.recover({**READY, "complete": True})
-        self.assertIs(res["complete"], True)
-        for extra in ({}, {"complete": False}, {"complete": "yes"}):
-            res, out = self.recover({**READY, **extra})
-            self.assertIs(res["complete"], False, extra)
-            self.assertIn("cannot approve", out)
+class OutcomeAndSummaryTests(Runner):
+    def reviewed(self, text, ok="true"):
+        f = self.dir / "review.json"
+        f.write_text(text)
+        out, _, _ = self.run_step("reviewed", {"OK": ok, "F": str(f)})
+        # the result is a heredoc output: its one line has no "=" that run_step could read as a name
+        lines = (self.dir / "output").read_text().splitlines()
+        return out, lines[lines.index("result<<PRREVIEW_EOF") + 1]
 
     def test_reviewed_outcome_reports_complete(self):
-        for direct, want in ((review(complete=True), "true"), (review(), "false"), (review(complete=False), "false")):
-            o, _, _ = self.run_step("reviewed", {"OK": "true", "DIRECT": direct, "RECOVERED": ""})
-            self.assertEqual((o["ok"], o["complete"]), ("true", want))
-        o, _, _ = self.run_step("reviewed", {"OK": "false", "DIRECT": "", "RECOVERED": ""})
-        self.assertEqual((o["ok"], o["complete"]), ("false", "false"))
+        for text, want in ((review(complete=True), "true"), (review(), "false"), (review(complete=False), "false"),
+                           (review(complete="yes"), "false"), (review(complete=None), "false")):
+            o, result = self.reviewed(text)
+            self.assertEqual((o["ok"], o["complete"]), ("true", want), text)
+            self.assertEqual(json.loads(result), json.loads(text))
+        o, result = self.reviewed(review(complete=True), ok="false")       # the step failed: its file counts for nothing
+        self.assertEqual((o["ok"], o["complete"], result), ("false", "false", ""))
+
+    def test_a_result_that_is_not_an_object_is_no_review(self):
+        for text in ("", "not json", "null", "[]", '"ready"'):
+            o, result = self.reviewed(text)
+            self.assertEqual((o["ok"], o["complete"], result), ("false", "false", ""), text)
+
+    def test_the_result_that_goes_through_env_stays_small(self):
+        # Linux allows 128 KiB for one environment variable; a report and its comments can be larger
+        o, result = self.reviewed(review(complete=True, resolved=["PRRT_x"], report="r" * 200000, comments=[{"body": "c" * 4000}] * 10))
+        self.assertEqual(o["complete"], "true")
+        self.assertEqual(json.loads(result), {**READY, "complete": True, "resolved": ["PRRT_x"]})
+
+    def summary(self, complete, report):
+        f = self.dir / "review.json"
+        f.write_text(review(complete=complete, report=report))
+        env = {"GH_TOKEN": "x", "PR_NUMBER": "7", "MODE": "full", "BASE": "", "RESULT": review(complete=complete), "F": str(f)}
+        return self.run_step("summary", env)[2]
 
     def test_summary_says_incomplete_not_approved(self):
-        env = {"GH_TOKEN": "x", "PR_NUMBER": "7", "MODE": "full", "BASE": ""}
-        _, _, log = self.run_step("summary", {**env, "RESULT": review(complete=False, report="**Verdict: ready**")})
+        log = self.summary(False, "**Verdict: ready**")
         self.assertIn("PR review incomplete, not approved", log)
         self.assertIn("**Verdict: ready**", log)
-        _, _, log = self.run_step("summary", {**env, "RESULT": review(complete=True, report="**Verdict: ready**")})
-        self.assertNotIn("incomplete", log)
+        self.assertIn("<!-- pr-review:summary -->", log)
+        self.assertNotIn("incomplete", self.summary(True, "**Verdict: ready**"))
+
+    def test_a_report_too_long_for_a_command_line_is_posted_whole(self):
+        report = "\u6f22" * 60000                                                     # 180,000 bytes
+        self.assertIn(report, self.summary(True, report))
+
+    def test_a_review_with_no_report_still_gets_a_summary(self):
+        self.assertIn("**Verdict: ready** (0 blockers, 0 majors, 0 findings in all)", self.summary(True, ""))
 
 
 class WorkflowTextTests(Runner):
     def test_both_engines_ask_for_complete(self):
-        self.assertEqual(self.text.count('"complete":{"type":"boolean"}'), 2)           # first review and confirm, claude engine
-        self.assertEqual(self.text.count('"required":["verdict","blockers","majors","findings","complete"]'), 1)
-        self.assertIn('"summary","complete"]', self.text)
-        self.assertIn('"complete": {"type": "boolean"}', self.text)                    # the api engine's script, embedded
+        # one driver for both engines and both passes, and its schema has `complete` as a required boolean
+        self.assertIn('"complete": {"type": "boolean"}', self.text)
+        self.assertEqual(self.text.count('chunked_review.py" review --engine "$ENGINE"'), 1)
+        self.assertEqual(self.text.count('chunked_review.py" confirm --engine "$ENGINE"'), 1)
 
     def test_background_tasks_are_off_for_both_claude_reviews(self):
-        self.assertEqual(self.text.count("CLAUDE_CODE_DISABLE_BACKGROUND_TASKS: '1'"), 2)
+        # both passes start the CLI through the driver, which gives every call this environment
+        self.assertIn('"CLAUDE_CODE_DISABLE_BACKGROUND_TASKS": "1"', self.text)
+
+    def test_the_reviews_hold_no_github_token(self):
+        for name in ("Review", "Confirm with a second review"):
+            step = "\n".join(step_lines(self.text, name))
+            for word in ("GH_TOKEN", "GITHUB_TOKEN", "github.token"):
+                self.assertNotIn(word, step, name)
+        self.assertIn("          persist-credentials: false", self.text)
+
+    def test_the_action_only_runs_as_a_courier(self):
+        lines = self.text.splitlines()
+        uses = [i for i, l in enumerate(lines) if "uses: anthropics/claude-code-action@" in l]
+        names = [next(l for l in reversed(lines[:i]) if l.startswith("      - name: ")).split("name: ")[1] for i in uses]
+        self.assertEqual(names, ["Resolve the threads the new code fixed", "Approve as the Claude App"])
 
     def test_decide_step_passes_the_review_mode(self):
         self.assertIn("          MODE: ${{ steps.gate.outputs.mode }}", step_lines(self.text, "Decide whether a second review must confirm"))
@@ -365,7 +475,7 @@ class WorkflowTextTests(Runner):
     def test_confirm_steps_use_the_model_the_decision_chose(self):
         self.assertNotIn("--model ${{ inputs.confirm-model }}", self.text)
         self.assertNotRegex(self.text, r"(?m)^\s+MODEL: \$\{\{ inputs\.confirm-model")
-        self.assertEqual(self.text.count("steps.decide.outputs.confirm_model"), 3)
+        self.assertEqual(self.text.count("steps.decide.outputs.confirm_model"), 2)   # the confirm and the final decision
 
 
 if __name__ == "__main__":
