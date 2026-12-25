@@ -265,7 +265,9 @@ def valid(out, kind, ids):
 def fresh(later, earlier):
     """The findings of a later call (a second try of a part, the joining call) that an earlier call did not already
     report. One on a line that already has a finding is the same finding in other words (models repeat them, whatever
-    the task says), so it is dropped, unless it is more severe than every finding there: nothing more severe is lost."""
+    the task says), so it is dropped, unless it is more severe than every finding there: nothing more severe is lost.
+    A different finding of the same or a lower severity on that line is dropped too (its text cannot tell it from a
+    repeat); the caller logs every one left out, and the line is reviewed again when it changes."""
     rank, top = {s: i for i, s in enumerate(SEVERITIES)}, {}
     for f in earlier:
         if f["line"] > 0:
@@ -559,6 +561,16 @@ def load_threads(path):
 def run(a, backend, stats, redact, now=time.monotonic):
     """Returns ("error", subtype, text) when there is no review at all, else ("ok", result, payload)."""
     t0, say, lock = now(), (lambda s: print(redact(s), flush=True)), threading.Lock()
+
+    def keep(label, later, earlier):
+        """fresh(), with one log line for each finding it leaves out, so that none goes without a trace."""
+        kept = fresh(later, earlier)
+        with lock:
+            for f in later:
+                if not any(f is k for k in kept):
+                    say(f"{label}: left out [{f['severity']}] {chunks.clean(f['path'], 200)}:{f['line']}, a line that already has "
+                        "a finding as severe: " + chunks.clean(f["body"], 300))
+        return kept
     with open(a.diff_file, "rb") as f:
         diff = f.read().decode("utf-8", "replace")
     parts = chunks.plan(diff, a.part_chars)
@@ -609,7 +621,7 @@ def run(a, backend, stats, redact, now=time.monotonic):
             if res is None:
                 errors.append((r["subtype"], str(r["error"] or "")))
                 continue
-            found += fresh(res["findings"], found)
+            found += keep(f"{label}, try {attempt}", res["findings"], found)
             if best is None or res["complete"]:
                 best = res
             if res["complete"]:
@@ -648,7 +660,7 @@ def run(a, backend, stats, redact, now=time.monotonic):
         errors += errs
         if best is not None:
             scope, overview, joined = best["scope"], best["overview"], best["complete"]
-            findings += [{**f, "part": "join"} for f in fresh(best["findings"], findings)]
+            findings += [{**f, "part": "join"} for f in keep("join", best["findings"], findings)]
             resolved |= set(best["resolved"])
 
     findings = dedupe(findings)

@@ -236,6 +236,9 @@ class TriesTests(Base):
         self.assertEqual((res.out["findings"], res.out["blockers"]), (2, 1))
         self.assertNotIn("reworded", res.out["report"])
         self.assertIn("It is worse than that.", res.out["report"])
+        self.assertIn("try 2: left out [minor] src/a.py:2, a line that already has a finding as severe: The first problem, reworded.",
+                      res.stdout)
+        self.assertNotIn("left out [blocker]", res.stdout)
 
     def test_a_partial_answer_resolves_no_thread(self):
         res = self.two_tries(lambda c: reply(c, resolved=["PRRT_a"], complete=False),
@@ -426,6 +429,8 @@ class OutputTests(Base):
         for text in ("Worse than the part said.", "Two parts disagree.", "Trouble of part 1."):
             self.assertIn(text, res.out["report"])
         self.assertEqual(sum(c["path"] == "src/a.py" for c in res.comments["comments"]), 1)
+        self.assertEqual([row for row in res.stdout.splitlines() if "left out" in row],
+                         ["join: left out [major] src/a.py:3, a line that already has a finding as severe: The same trouble in other words."])
 
     def test_a_join_that_fails_twice_keeps_the_findings_of_the_parts(self):
         def answer(c):
