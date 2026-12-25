@@ -420,7 +420,8 @@ class ClaudeBackend:
                     pass
                 p.communicate()
                 return failed("error_timeout", f"no answer within {int(timeout)} seconds")
-            return self.read(p.returncode, out, err)
+            redact = Redactor(self.child)     # here, because read() keeps only the ends of these
+            return self.read(p.returncode, redact(out), redact(err))
         finally:
             shutil.rmtree(d, ignore_errors=True)
 
@@ -562,7 +563,10 @@ def run(a, backend, stats, redact, now=time.monotonic):
             try:
                 r = backend(label, system_, user, schema(kind_), min(CALL_CAP, left))
             except Exception as e:     # a bug here must not take the other parts down with it
-                r = failed("error_internal", f"{type(e).__name__}: {e}"[:300])
+                r = failed("error_internal", redact(f"{type(e).__name__}: {e}")[:300])
+            # redact before anything cuts a text: half a credential is no longer recognised
+            r = {**r, "output": json.loads(redact(json.dumps(r["output"], ensure_ascii=False))),
+                 "error": redact(r["error"]) if r["error"] else None}
             stats.add(r)
             res = valid(r["output"], kind_, ids) if r["ok"] else None
             if r["ok"] and res is None:
@@ -636,7 +640,7 @@ def run(a, backend, stats, redact, now=time.monotonic):
          "open": open_threads, "coverage": coverage}
     report = redact(fit_report(o))
     for f in findings:
-        say(f"finding [{f['severity']}] {f['path']}:{f['line']} (part {f['part']}): " + chunks.clean(f["body"], 300))
+        say(f"finding [{f['severity']}] {chunks.clean(f['path'], 200)}:{f['line']} (part {f['part']}): " + chunks.clean(f["body"], 300))
     result = {"verdict": verdict, "blockers": blockers, "majors": majors, "findings": total}
     payload = None
     if a.command == "review":
@@ -676,7 +680,7 @@ def main(argv=None, backend=None, now=time.monotonic):
     def finish(subtype, error, code):
         with open(a.usage, "w", encoding="utf-8") as f:
             f.write(redact(json.dumps(stats.record(subtype, redact(error) if error else None))))
-        print(redact(f"{a.command}: engine {a.engine}, {stats.calls} call(s), ${stats.cost:.4f} -> {subtype}" + (f": {error}" if error else "")))
+        print(redact(f"{a.command}: engine {a.engine}, {stats.calls} call(s), ${stats.cost:.4f} -> {subtype}" + (f": {chunks.clean(redact(error), 600)}" if error else "")))
         return code
 
     if backend is None:
