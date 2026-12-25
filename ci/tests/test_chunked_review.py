@@ -648,6 +648,11 @@ print({json.dumps(record)!r})
         records = [{**good, "structured_output": {"a": 0}}, {"type": "assistant"}, good, {"type": "system"}]
         self.assertEqual(read(0, json.dumps(records), "")["output"], {"a": 1})
         self.assertEqual(read(0, json.dumps([{"type": "system"}]), "")["subtype"], "error_no_record")
+        # the tool calls Claude Code refused are named in the log, and only as tool names
+        denials = [{"tool_name": "Grep"}, {"tool_name": "Grep", "tool_input": {"pattern": "x"}}, {"tool_name": "a<!--b"}, "junk"]
+        self.assertEqual(read(0, json.dumps({**good, "permission_denials": denials}), "")["refused"], "? x1, Grep x2")
+        self.assertEqual(read(0, json.dumps({**good, "is_error": True, "permission_denials": denials[:1]}), "")["refused"], "Grep x1")
+        self.assertEqual(read(0, json.dumps(good), "")["refused"], "")
 
     def test_a_call_that_takes_too_long_is_killed(self):
         claude = self.script("import time\ntime.sleep(60)\n")

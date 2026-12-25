@@ -16,6 +16,8 @@ jobs:
         run: python3 -m unittest discover -s skills/resume-topic/tests -q
       - name: Context guard tests
         run: python3 -m unittest discover -s claude/tests -q
+      - name: PyYAML, for the test that parses the generated workflow
+        run: python3 -m pip install -q pyyaml==6.0.3
       - name: API reviewer tests (engine api)
         run: python3 -m unittest discover -s ci/tests -q
       - name: Org guard tests

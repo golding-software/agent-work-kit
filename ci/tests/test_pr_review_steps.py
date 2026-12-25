@@ -228,9 +228,6 @@ class InlinedModulesTests(StepRunner):
         self.assertIn("::error title=Review failed::[error_setup] Claude Code is not installed on the runner", text)
 
 
-if __name__ == "__main__":
-    unittest.main()
-
 
 class WorkflowFileTests(unittest.TestCase):
     def test_the_generated_workflow_is_valid_yaml(self):
@@ -238,9 +235,15 @@ class WorkflowFileTests(unittest.TestCase):
         try:
             import yaml
         except ImportError:
+            if os.environ.get("CI"):   # the check workflow installs it: a skip there would hide a workflow that does not parse
+                self.fail("PyYAML is not installed in CI, so the generated workflow was not parsed")
             self.skipTest("PyYAML is not installed")
         root = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
         with open(os.path.join(root, ".github", "workflows", "pr-review.yml"), encoding="utf-8") as f:
             doc = yaml.safe_load(f)
         self.assertIn("timeout-minutes", doc[True]["workflow_call"]["inputs"])   # YAML reads the key `on` as true
         self.assertTrue(doc["jobs"]["review"]["steps"])
+
+
+if __name__ == "__main__":
+    unittest.main()

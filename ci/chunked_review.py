@@ -358,6 +358,13 @@ def drop_outside_links(root):
     return removed
 
 
+def refused_tools(v):
+    """The tools Claude Code refused in one call ("Grep x2"), for the log: a read that the rules block shows up here."""
+    names = [str(d.get("tool_name") or "?") for d in v if isinstance(d, dict)] if isinstance(v, list) else []
+    names = [n if re.fullmatch(r"[A-Za-z_]{1,30}", n) else "?" for n in names]
+    return ", ".join(f"{n} x{names.count(n)}" for n in sorted(set(names)))
+
+
 def failed(subtype, error, turns=0, cost=0.0, usage=None):
     return {"ok": False, "output": None, "subtype": subtype, "error": error, "turns": turns, "cost": cost, "usage": usage or {}}
 
@@ -444,12 +451,14 @@ class ClaudeBackend:
             return failed("error_no_record", f"Claude Code exited {code} without a result record: {(err or out or '').strip()[-300:]}")
         usage = rec.get("modelUsage") if isinstance(rec.get("modelUsage"), dict) else {}
         turns, cost = int(rec.get("num_turns") or 0), float(rec.get("total_cost_usd") or 0)
-        so = rec.get("structured_output")
+        so, refused = rec.get("structured_output"), refused_tools(rec.get("permission_denials"))
         if code == 0 and rec.get("is_error") is False and rec.get("subtype") == "success" and isinstance(so, dict):
-            return {"ok": True, "output": so, "subtype": "success", "error": None, "turns": turns, "cost": cost, "usage": usage}
+            return {"ok": True, "output": so, "subtype": "success", "error": None, "turns": turns, "cost": cost, "usage": usage,
+                    "refused": refused}
         subtype = str(rec.get("subtype") or "error")
         subtype = "error_no_result" if subtype == "success" else subtype
-        return failed(subtype, str(rec.get("result") or f"exit {code}, no structured result")[:300], turns, cost, usage)
+        return {**failed(subtype, str(rec.get("result") or f"exit {code}, no structured result")[:300], turns, cost, usage),
+                "refused": refused}
 
 
 class CallTimeout(Exception):
@@ -584,7 +593,8 @@ def run(a, backend, stats, redact, now=time.monotonic):
                 r = {**r, "subtype": "error_invalid_result", "error": "the answer did not have the fields of a result"}
             with lock:
                 say(f"{label}, try {attempt}: " + (f"{len(res['findings'])} finding(s), complete={str(res['complete']).lower()}" if res
-                    else f"{r['subtype']}: {chunks.clean(str(r['error'] or ''), 300)}") + f", {r['turns']} turn(s), ${r['cost']:.4f}")
+                    else f"{r['subtype']}: {chunks.clean(str(r['error'] or ''), 300)}") + f", {r['turns']} turn(s), ${r['cost']:.4f}"
+                    + (f", refused tool calls: {r['refused']}" if r.get("refused") else ""))
             if res is None:
                 errors.append((r["subtype"], str(r["error"] or "")))
                 continue
