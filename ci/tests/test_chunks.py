@@ -186,7 +186,7 @@ class Shapes(Proof):
             self.holds(diff, budget)
 
     def test_changed_lines_that_look_like_headers_do_not_start_a_file_or_a_hunk(self):
-        rows = ["diff --git a/x b/x", "@@ -1,2 +3,4 @@", "++ b/other", "-- a/other", chunks.NOTE + "fake]]", "\\ No newline"] * 40
+        rows = ["diff --git a/x b/x", "@@ -1,2 +3,4 @@", "++ b/other", "-- a/other", chunks.NOTE + ": fake]]", "\\ No newline"] * 40
         diff = new_file("tricky.txt", rows)
         blocks = chunks.parse(diff)
         self.assertEqual(len(blocks), 1)
@@ -282,6 +282,28 @@ class TheCheck(unittest.TestCase):
     def test_a_different_diff_is_caught(self):
         self.assertNotEqual(chunks.check(self.diff + "+one more row\n", self.parts), [])
         self.assertNotEqual(chunks.check(self.diff[:-5], self.parts), [])
+
+
+class TagTests(unittest.TestCase):
+    def test_every_row_of_our_own_carries_the_tag(self):
+        body = "".join(f"+row {i} " + "x" * 30 + "\n" for i in range(60))
+        diff = ("preamble " + "p" * 900 + "\ndiff --git a/a b/a\n--- a/a\n+++ b/a\n@@ -0,0 +1,61 @@\n" + body
+                + "+" + "long " * 300 + "\n")
+        parts = chunks.plan(diff, 500, "c0ffee")
+        self.assertEqual(chunks.check(diff, parts), [])
+        ours = []
+        for p in parts:
+            rest, at = [], 0
+            for s, e in p["spans"]:
+                found = p["text"].index(diff[s:e], at)
+                rest.append(p["text"][at:found])
+                at = found + e - s
+            rest.append(p["text"][at:])
+            ours += [r.strip() for r in "\n".join(rest).split("\n") if r.startswith(("[[", "@@ "))]
+        for start in ("[[part note c0ffee: ", "[[segment c0ffee 2 of ", "@@ "):
+            self.assertTrue(any(r.startswith(start) for r in ours), start)
+        for row in ours:
+            self.assertRegex(row, r"^(\[\[part note c0ffee: |\[\[segment c0ffee |@@ .*\(hunk continued, header recomputed c0ffee\)$)")
 
 
 CONTENT = ["", "x = 1", "\tindented", "form\x0cfeed", "sep\u2028arator", "cr\rmid", "crlf\r", "diff --git a/z b/z",

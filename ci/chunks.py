@@ -3,7 +3,7 @@
 The review engine reads the change itself and gives the model one part at a time, with the text in
 the prompt, so finishing a review never depends on the model choosing to read. Standard library only.
 
-    parts = plan(diff_text, budget)       # the parts, in diff order
+    parts = plan(diff_text, budget, tag)  # the parts, in diff order
     problems = check(diff_text, parts)    # [] = every character of the diff is in exactly one part
 
 A part is a dict: id (1..n), text (what the model is shown), spans ([start, end) offsets into the
@@ -21,7 +21,9 @@ There is no size and no number of files at which it stops.
 Rows this module adds (a repeated file header, a recomputed hunk header, a note) never start with a
 character a hunk line can start with, and a note starts with NOTE. Rows are split on "\\n" only:
 git ends a row there and nowhere else, while str.splitlines also breaks on a form feed, a lone
-carriage return and U+2028, which may all sit inside a changed line.
+carriage return and U+2028, which may all sit inside a changed line. A model may read such a
+character as a new row, so the text after it could pass for one of ours: every note, segment label
+and recomputed header carries `tag`, which the caller draws at random for each run.
 """
 import hashlib
 import re
@@ -29,7 +31,7 @@ import re
 DEFAULT_BUDGET = 60000
 FILE_START = ("diff --git ", "diff --cc ", "diff --combined ")
 HUNK = re.compile(r"@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@")
-NOTE = "[[part note: "
+NOTE = "[[part note"
 RECOMPUTED = "the hunk is split: the header below is recomputed for the lines in this part"
 UNNUMBERED = "this part continues a split hunk whose line numbers are not known"
 ESCAPES = {"a": 7, "b": 8, "t": 9, "n": 10, "v": 11, "f": 12, "r": 13, '"': 34, "\\": 92}
@@ -188,16 +190,17 @@ def _sides(diff, start):
     return None
 
 
-def _hunk_header(old, old_n, new, new_n):
+def _hunk_header(old, old_n, new, new_n, mark=""):
     """A hunk header for a piece of a split hunk; with no lines on a side git names the line before."""
     a = old if old_n else max(old - 1, 0)
     c = new if new_n else max(new - 1, 0)
-    return f"@@ -{a},{old_n} +{c},{new_n} @@ (hunk continued, header recomputed)\n"
+    return f"@@ -{a},{old_n} +{c},{new_n} @@ (hunk continued, header recomputed{mark})\n"
 
 
 class _Planner:
-    def __init__(self, diff, budget):
+    def __init__(self, diff, budget, tag=""):
         self.diff, self.budget, self.parts = diff, max(1, int(budget)), []
+        self.mark = f" {tag}" if tag else ""       # in every row of our own
         self._open()
 
     def _open(self):
@@ -233,7 +236,7 @@ class _Planner:
         self.joined, self.row_start = False, text.endswith("\n")
 
     def note(self, text):
-        self.synth(f"{NOTE}{text}]]\n")
+        self.synth(f"{NOTE}{self.mark}: {text}]]\n")
 
     def flush(self):
         if self.spans:
@@ -300,7 +303,7 @@ class _Planner:
             stop = min(line_end, pos + (first if k == 1 else self.budget))
             if k > 1:
                 self.next_part(block)
-                self.synth(f"[[segment {k} of {total} of {label}]] ")
+                self.synth(f"[[segment{self.mark} {k} of {total} of {label}]] ")
             self.span(pos, stop, block, new_range)
             if stop < line_end:
                 self.note(f"the row above is segment {k} of {total} of {label}; "
@@ -363,7 +366,7 @@ class _Planner:
                 self.long_row(block, rows[i][0], rows[i][1], rows[i][2],
                               f"one long line of {clean(block['path'])}{where}",
                               (new_next, new_next) if numbered and c[1] else None,
-                              _hunk_header(old_next, c[0], new_next, c[1]) if numbered else None,
+                              _hunk_header(old_next, c[0], new_next, c[1], self.mark) if numbered else None,
                               lost=not numbered)
                 if numbered:
                     old_next, new_next = old_next + c[0], new_next + c[1]
@@ -380,7 +383,7 @@ class _Planner:
             numbered = c is not None
             if i and numbered:
                 self.note(RECOMPUTED)
-                self.synth(_hunk_header(old_next, c[0], new_next, c[1]))
+                self.synth(_hunk_header(old_next, c[0], new_next, c[1], self.mark))
             elif i:
                 self.note(UNNUMBERED)
             self.span(rows[i][0], rows[j - 1][2], block,
@@ -404,10 +407,10 @@ def _sha(text):
     return hashlib.sha256(text.encode("utf-8", "surrogatepass")).hexdigest()
 
 
-def plan(diff, budget=DEFAULT_BUDGET):
+def plan(diff, budget=DEFAULT_BUDGET, tag=""):
     """Cut the diff into parts of at most `budget` diff characters each. See the module text."""
     blocks = parse(diff)
-    raw_parts = _Planner(diff, budget).run(blocks)
+    raw_parts = _Planner(diff, budget, tag).run(blocks)
     held = {}
     for part in raw_parts:
         for index in part["touched"]:

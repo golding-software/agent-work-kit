@@ -191,6 +191,69 @@ class FinalTests(Runner):
         self.assertEqual((o.get("approve"), o.get("confirmed_by")), ("true", ""))
 
 
+def open_thread(path, body="**major** wrong"):
+    said = {"author": {"login": "github-actions"}, "body": body, "url": f"https://x/{path}"}
+    return {"id": "PRRT_" + path.replace(".", "_"), "isResolved": False, "isOutdated": False, "path": path, "line": 3,
+            "comments": {"nodes": [said]}, "last": {"nodes": [said]}}
+
+
+def thread_page(nodes=(), more=False):
+    info = {"hasNextPage": more, "endCursor": "c1"}
+    return json.dumps({"data": {"repository": {"pullRequest": {"reviewThreads": {"pageInfo": info, "nodes": list(nodes)}}}}})
+
+
+# `gh api graphql --paginate` prints one document for each page. Without --paginate or the cursor this gh refuses.
+PAGED_GH = r"""#!/bin/bash
+case "$1 $2" in
+  "pr view") echo "$HEAD_SHA" ;;
+  "api graphql")
+    case "$*" in *--paginate*'$endCursor:String'*'after:$endCursor'*'pageInfo{hasNextPage endCursor}'*) ;; *) exit 9 ;; esac
+    cat "$PAGES"; exit "${GH_RC:-0}" ;;
+esac
+"""
+
+
+class ThreadPageTests(Runner):
+    """The thread list is read to its last page, and a list that is not whole never approves."""
+
+    def final(self, *pages, rc=0):
+        (self.dir / "bin" / "gh").write_text(PAGED_GH)
+        (self.dir / "pages").write_text("".join(f"{p}\n" for p in pages))
+        env = {"GH_TOKEN": "x", "PR_NUMBER": "7", "FIRST": review(complete=True), "SECOND_FILE": "", "CONFIRMED_BY": "",
+               "CONFIRM": "false", "ON_MINOR": "false", "MAXF": "-1", "NO_OPEN": "true", "MINOR_OK": "false", "SHADOW": "false",
+               "PAGES": str(self.dir / "pages"), "GH_RC": str(rc)}
+        o, log, _ = self.run_step("final", env)
+        return o.get("approve"), log
+
+    def test_an_open_thread_on_a_later_page_blocks(self):
+        approve, log = self.final(thread_page(more=True), thread_page([open_thread("b.py")]))
+        self.assertEqual(approve, "false")
+        self.assertIn("1 earlier review thread(s) of the bot are still open", log)
+
+    def test_every_page_clean_approves(self):
+        self.assertEqual(self.final(thread_page(more=True), thread_page())[0], "true")
+
+    def test_a_list_that_is_not_whole_never_approves(self):
+        for pages, rc in (((thread_page(more=True),), 0),                    # a next page that was never read
+                          ((thread_page(more=True),), 1),                    # the second call failed
+                          ((thread_page(),), 1),
+                          ((thread_page(more=True), '{"errors": [{}]}'), 0),
+                          (('{"errors": [{}]}', thread_page()), 0),
+                          ((), 0)):
+            approve, log = self.final(*pages, rc=rc)
+            self.assertEqual(approve, "false", (pages, rc))
+            self.assertIn("could not read the open review threads", log)
+
+    def test_the_reviewer_gets_the_threads_of_every_page(self):
+        (self.dir / "bin" / "gh").write_text(PAGED_GH)
+        (self.dir / "pages").write_text(thread_page([open_thread("a.py")], more=True) + "\n" + thread_page([open_thread("b.py")]) + "\n")
+        out = self.dir / "threads.json"
+        o, _, _ = self.run_step("threads", {"GH_TOKEN": "x", "PR_NUMBER": "7", "OUT": str(out), "SHADOW": "false",
+                                            "PAGES": str(self.dir / "pages")})
+        self.assertEqual([t["path"] for t in json.loads(out.read_text())], ["a.py", "b.py"])
+        self.assertEqual(o.get("open"), "2")
+
+
 BOT = "github-actions[bot]"
 BASE_BOT, BASE_OTHER = "b" * 40, "c" * 40
 
