@@ -211,22 +211,21 @@ jobs:
           if [ -z "$skip" ] && [ "$IS_DRAFT" = true ]; then skip="draft PR"; fi
           if [ -z "$skip" ] && [ "$AUTHOR_TYPE" = Bot ]; then skip="opened by a bot"; fi
           if [ -z "$skip" ]; then
-            # GitHub refuses the diff of a very large PR (over 300 files or 20,000 lines), and with it this list. The files API
-            # still names up to 3,000 files; the count is checked, because a list cut short could hide a protected path.
-            if ! gh pr diff "$PR_NUMBER" --repo "$GITHUB_REPOSITORY" --name-only > "$RUNNER_TEMP/changed.txt"; then
-              want=$(gh pr view "$PR_NUMBER" --repo "$GITHUB_REPOSITORY" --json changedFiles --jq .changedFiles || true)
-              gh api "repos/$GITHUB_REPOSITORY/pulls/$PR_NUMBER/files?per_page=100" --paginate --jq '.[].filename' > "$RUNNER_TEMP/changed.txt" || want=""
-              got=$(wc -l < "$RUNNER_TEMP/changed.txt" | tr -d ' ')
-              if [ -z "$want" ] || [ "$got" != "$want" ]; then
-                echo "::error title=Changed files unknown::GitHub refused the PR's diff and listed $got of ${want:-an unknown number of} changed files, so the protected-path check cannot run; not approving"
-                echo "skip=true" >> "$GITHUB_OUTPUT"; exit 1
-              fi
-              echo "GitHub refused the PR's diff; took the $got changed paths from the files API"
+            # The names come from the files API, as JSON, and never from `gh pr diff --name-only`: gh reads the header lines of the
+            # diff and drops a file whose name git prints in quotes (non-ASCII or a control character). A newline or carriage return
+            # in a name becomes "?", so one file is one row. The files API names up to 3,000 files, and GitHub refuses the diff of a
+            # very large PR, so the count is checked: a list cut short could hide a protected path. Fail closed.
+            want=$(gh pr view "$PR_NUMBER" --repo "$GITHUB_REPOSITORY" --json changedFiles --jq .changedFiles || true)
+            gh api "repos/$GITHUB_REPOSITORY/pulls/$PR_NUMBER/files?per_page=100" --paginate --jq '.[] | .filename | gsub("[\n\r]"; "?")' > "$RUNNER_TEMP/changed.txt" || want=""
+            got=$(wc -l < "$RUNNER_TEMP/changed.txt" | tr -d ' ')
+            if [ -z "$want" ] || [ "$got" != "$want" ]; then
+              echo "::error title=Changed files unknown::the files API listed $got of ${want:-an unknown number of} changed files, so the protected-path check cannot run; not approving"
+              echo "skip=true" >> "$GITHUB_OUTPUT"; exit 1
             fi
-            # --name-only lists only a renamed file's new path. Add the old path too, so moving a protected file
+            # The files API gives a renamed file's new name only. Add the old path too, so moving a protected file
             # (never-approve-paths) or the caller workflow elsewhere is still matched. Fail closed: if the list cannot
             # be read, stop here, so nothing downstream can approve.
-            gh api "repos/$GITHUB_REPOSITORY/pulls/$PR_NUMBER/files" --paginate --jq '.[].previous_filename // empty' > "$RUNNER_TEMP/renamed.txt" \
+            gh api "repos/$GITHUB_REPOSITORY/pulls/$PR_NUMBER/files?per_page=100" --paginate --jq '.[] | .previous_filename // empty | gsub("[\n\r]"; "?")' > "$RUNNER_TEMP/renamed.txt" \
               || { echo "::error title=Changed files unknown::could not list the PR's files, so the protected-path check cannot run; not approving"; echo "skip=true" >> "$GITHUB_OUTPUT"; exit 1; }
             cat "$RUNNER_TEMP/renamed.txt" >> "$RUNNER_TEMP/changed.txt"
             if grep -qxF "$CALLER" "$RUNNER_TEMP/changed.txt"; then skip="this PR edits the review workflow"; fi

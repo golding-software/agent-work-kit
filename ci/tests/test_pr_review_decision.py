@@ -294,9 +294,10 @@ case "$args" in
   *"-X PATCH"*|*"-X POST"*) echo "$3 $4" >> "$GH_LOG" ;;
   *"/issues/7/comments"*) jq -r "$filter" "$COMMENTS" ;;
   "pr view"*isDraft*) echo false ;;
+  "pr view"*"--json changedFiles "*) echo 1 ;;
   "pr view"*changedFiles*) echo "$PR_SIZE" ;;
   "pr diff"*) echo src/a.py ;;
-  *"/pulls/7/files"*) ;;
+  *"/pulls/7/files"*) echo '[{"filename":"src/a.py"}]' | jq -r "$filter" ;;
   *"/compare/"*"--jq .status"*) echo ahead ;;
   *"/compare/"*"vnd.github.diff"*) printf 'diff --git a/src/a.py b/src/a.py\n+one line\n' ;;
   *"/compare/"*) echo "$HEAD_SHA 1" ;;

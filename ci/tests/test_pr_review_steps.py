@@ -31,7 +31,7 @@ class StepRunner(Runner):
 
 
 class LargeFileListTests(StepRunner):
-    """`gh pr diff --name-only` is refused for a very large PR too."""
+    """The changed files come from the files API, counted against changedFiles: a list cut short stops the gate."""
 
     def gate(self, count, listed, renamed="", caller=".github/workflows/review.yml"):
         (self.dir / "names").write_text("".join(f"{n}\n" for n in listed))
@@ -39,7 +39,6 @@ class LargeFileListTests(StepRunner):
         self.tool("gh", r"""#!/bin/bash
 case "$*" in
   *isDraft*) echo false ;;
-  "pr diff"*) echo "HTTP 406: the diff exceeded the maximum number of files (300)" >&2; exit 1 ;;
   *"--jq .changedFiles"*) echo "$COUNT" ;;
   *previous_filename*) cat "$D/renamed" ;;
   *"/pulls/7/files"*) cat "$D/names" ;;
