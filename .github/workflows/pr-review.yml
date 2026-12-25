@@ -410,7 +410,7 @@ jobs:
           # A thread is "gone" when it is outdated (its code changed) and its file is no longer part of the PR (deleted or reverted):
           # nothing is left to fix, so the workflow resolves it itself and it does not block approval.
           if [ -s "$RUNNER_TEMP/changed.txt" ]; then
-            jq --rawfile c "$RUNNER_TEMP/changed.txt" '($c | split("\n")) as $files | map(. + {gone: (.outdated and ((.path // "") as $p | ($files | index($p)) == null))})' "$OUT" > "$OUT.tmp" 2>/dev/null && mv "$OUT.tmp" "$OUT" || true
+            jq --rawfile c "$RUNNER_TEMP/changed.txt" '($c | split("\n")) as $files | map(. + {gone: (.outdated and (((.path // "") | gsub("[\n\r]"; "?")) as $p | ($files | index($p)) == null))})' "$OUT" > "$OUT.tmp" 2>/dev/null && mv "$OUT.tmp" "$OUT" || true
           fi
           echo "open=$(jq length "$OUT")" >> "$GITHUB_OUTPUT"
           echo "open earlier review threads: $(jq length "$OUT") ($(jq '[.[] | select(.gone)] | length' "$OUT" 2>/dev/null || echo 0) on files no longer in the PR)"
