@@ -34,14 +34,12 @@ same as the first model, it gets a second review on the model that made the firs
 
 **An unfinished review is never approved** (v1.3.0). Every review's result carries a required boolean
 `complete`: true only if the reviewer read the whole change (every changed file) and finished every step;
-false if it stopped early, could not read something, a delegated read did not come back, or it hit a limit.
+false if it stopped early, could not read something, or hit a limit.
 Approval needs `complete: true` from every review that counts (the first, and the second when it runs);
 missing, null or false means no approval, the summary comment says "PR review incomplete, not approved",
-and the commit is not recorded as reviewed, so the next push is reviewed in full. A result recovered
-after a turn-cap overshoot counts only if it says `complete: true`. On the `claude` engine the review runs
-with `CLAUDE_CODE_DISABLE_BACKGROUND_TASKS=1`, so subagents run in the foreground and the run cannot end
-before they report; the `api` engine also forces `complete` to false when its turn or budget limit cut the
-review short.
+and the commit is not recorded as reviewed, so the next push is reviewed in full. There is no recovery
+step: the review either writes a result or exits with an error, and then the check fails (never in shadow
+mode). The `api` engine also forces `complete` to false when its turn or budget limit cut the review short.
 
 **A PR of any size is reviewed** (v1.4.0). The workflow, not the model, cuts the diff into parts of at most 60,000
 characters (whole files first, then hunks, then the lines of a long hunk: [`ci/chunks.py`](../../../ci/chunks.py)) and proves,
@@ -53,8 +51,15 @@ still open and not minor counts as a major. A PR that fits in one part costs one
 `complete` only when the proof passed, every part came back valid and complete, and the joining call finished;
 otherwise the summary names the parts and files that were not reviewed, and the PR is not approved. A diff GitHub
 refuses to serve is computed from the merge base with git; if that fails too, the review fails instead of running on an
-empty diff. `timeout-minutes` (default 90) bounds the job: the review stops starting calls when its share of the time
-is used and reports what is left. `max-turns` and `max-budget-usd` apply to each call.
+empty diff. `max-turns` and `max-budget-usd` apply to each call.
+
+- **File limit:** a PR of more than 3,000 changed files still stops with a clear error before the review, because
+  GitHub's files API lists at most 3,000 files.
+- **Time:** `timeout-minutes` (default 90) bounds the job. The first review may use 60% of the time left when it
+  starts, the second review the rest minus four minutes. A review stops starting calls when its share is used and
+  reports what is left. With less than about 12 minutes left at the start, a diff of more than one part gets no
+  review, so keep the value at 20 or more.
+- **Empty diff:** it fails the check. Nothing is approved without a diff.
 
 On the `claude` engine each call is the Claude Code CLI in print mode, able only to read the checkout: an empty working
 folder and an empty config folder outside it; no hooks, MCP servers, slash commands or project settings from the PR;
@@ -63,7 +68,7 @@ holds one credential and no GitHub token. The workflow posts the inline comments
 `github-actions[bot]`), as on the `api` engine.
 
 **Cost controls** (caller settings). `effort` (default `medium`) and `max-turns` (default 30) bound each
-review; `trivial-push-lines` (default 0 = off) skips re-reviewing a push of fewer changed lines than that
+model call; `trivial-push-lines` (default 0 = off) skips re-reviewing a push of fewer changed lines than that
 on an already-reviewed PR (a human re-approves; the label `review:full` forces a review). Each run's
 cost is written to the run summary and ends the PR's summary comment (`cost-in-comment: false` keeps it in the run
 summary only). Draft and bot PRs are skipped. Not yet implemented: an

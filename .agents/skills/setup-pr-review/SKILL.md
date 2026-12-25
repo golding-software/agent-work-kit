@@ -33,7 +33,7 @@ existing file and show the difference.
    ticket without enough detail to review against is a major finding. Jira users: the project keys
    (`jira-projects`, e.g. `KAN`) so keys anywhere in the title, body or branch count.
 5. **Models** [keep the defaults: Haiku reviews every PR, Sonnet confirms before any approval, PRs of
-   400+ lines or 15+ files go to Sonnet with a Haiku context-reader], and **approve-on-minor** [no]. **Version tag** [the latest release of golding-software/agent-work-kit].
+   400+ lines or 15+ files go to Sonnet], and **approve-on-minor** [no]. **Version tag** [the latest release of golding-software/agent-work-kit].
 6. **A tailored rubric**: start from the built-in one and adapt it to this repo [no].
 
 ## 3. Write the files

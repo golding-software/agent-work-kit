@@ -94,7 +94,7 @@ on:
         type: string
         default: '30'
       timeout-minutes:
-        description: How long the whole job may take, in minutes. The first review may use 60% of what is left when it starts, the second review the rest minus four minutes; parts that do not fit in the time are named in the report and the review is then incomplete, never approved. Below about 20 there is no time for a diff of more than one part
+        description: How long the whole job may take, in minutes. The first review may use 60% of what is left when it starts, the second review the rest minus four minutes; parts that do not fit in the time are named in the report and the review is then incomplete, never approved. Keep it at 20 or more: with under about 12 minutes left when the first review starts, a diff of more than one part gets no review
         type: number
         default: 90
       trivial-push-lines:
@@ -2079,6 +2079,12 @@ jobs:
 
           # ---------------------------------------------------------------- results
 
+          def plain(text):
+              """The workflow finds its own comments by HTML-comment markers (`<!-- pr-review:... -->`), and a thread whose last
+              comment holds one counts as settled: text that came from the model never opens an HTML comment."""
+              return text.replace("<!--", "&lt;!--")
+
+
           def valid(out, kind, ids):
               """The model's answer as a checked result, or None when it is not one (the call then counts as failed)."""
               if not isinstance(out, dict) or any(k not in out for k in schema(kind)["required"]):
@@ -2089,14 +2095,15 @@ jobs:
               for f in out["findings"]:
                   if not isinstance(f, dict) or f.get("severity") not in SEVERITIES:
                       return None
-                  body, path, line = f.get("body"), str(f.get("path") or "").strip(), f.get("line")
+                  # the path is the model's text: one row, no backticks, so the log, the report and the join input can use it as it is
+                  body, path, line = f.get("body"), chunks.clean(str(f.get("path") or "").replace("`", "").strip(), 300), f.get("line")
                   if not isinstance(body, str) or not body.strip():
                       return None
                   if path.startswith("./"):
                       path = path[2:]
                   line = line if isinstance(line, int) and not isinstance(line, bool) and line > 0 else 0
-                  findings.append({"severity": f["severity"], "path": path, "line": line, "body": body.strip()[:BODY_MAX]})
-              text = lambda k, n: str(out.get(k) or "").strip()[:n]
+                  findings.append({"severity": f["severity"], "path": plain(path), "line": line, "body": plain(body.strip())[:BODY_MAX]})
+              text = lambda k, n: plain(str(out.get(k) or "").strip())[:n]
               return {"findings": findings, "summary": " ".join(text("summary", SUMMARY_MAX * 4).split())[:SUMMARY_MAX],
                       "resolved": [i for i in out["resolved"] if isinstance(i, str) and i in ids],
                       "complete": out.get("complete") is True, "scope": text("scope", SCOPE_MAX), "overview": text("overview", OVERVIEW_MAX)}
@@ -2314,6 +2321,10 @@ jobs:
                   self.api_errors = getattr(client, "api_errors", (RuntimeError,))
 
               def setup(self):
+                  # first, whatever else fails: the rubric may be a file of the checkout, and it is read by this script, not by a tool
+                  n = drop_outside_links(self.a.workspace)
+                  if n:
+                      print(f"removed {n} symlink(s) that point outside the checkout")
                   try:
                       import anthropic
                   except ImportError as e:
@@ -2334,7 +2345,7 @@ jobs:
                       return failed("error_timeout", f"no answer within {int(timeout)} seconds", tally.calls, tally.cost, usage())
                   except self.api_errors as e:
                       status, msg = getattr(e, "status_code", None), getattr(e, "message", None) or str(e)
-                      return failed("error_api", (f"API error {status}: " if status else "API error: ") + msg[:300], tally.calls, tally.cost, usage())
+                      return failed("error_api", (f"API error {status}: " if status else "API error: ") + msg, tally.calls, tally.cost, usage())
                   if result is None:
                       return failed(subtype, error, tally.calls, tally.cost, usage())
                   return {"ok": True, "output": result, "subtype": "success", "error": None, "turns": tally.calls, "cost": tally.cost, "usage": usage()}
@@ -2401,7 +2412,7 @@ jobs:
 
               def call(label, kind_, system_, user, ids, until):
                   """Up to two tries; returns (the best valid result or None, the errors)."""
-                  best, errors = None, []
+                  best, errors, found = None, [], []
                   for attempt in (1, 2):
                       left = until - now()
                       if left < MIN_CALL:
@@ -2413,7 +2424,7 @@ jobs:
                           r = failed("error_internal", redact(f"{type(e).__name__}: {e}")[:300])
                       # redact before anything cuts a text: half a credential is no longer recognised
                       r = {**r, "output": json.loads(redact(json.dumps(r["output"], ensure_ascii=False))),
-                           "error": redact(r["error"]) if r["error"] else None}
+                           "error": redact(str(r["error"]))[:2000] if r["error"] else None}
                       stats.add(r)
                       res = valid(r["output"], kind_, ids) if r["ok"] else None
                       if r["ok"] and res is None:
@@ -2424,11 +2435,16 @@ jobs:
                       if res is None:
                           errors.append((r["subtype"], str(r["error"] or "")))
                           continue
+                      found += res["findings"]
                       if best is None or res["complete"]:
                           best = res
                       if res["complete"]:
                           break
                       errors.append(("incomplete", "the model said it did not read the whole part"))
+                  if best is not None:
+                      # Every valid try's findings count: one more finding can never approve wrongly, and dedupe() drops the repeats.
+                      # A thread is settled only by an answer that read all of its part.
+                      best = {**best, "findings": found, "resolved": best["resolved"] if best["complete"] else []}
                   return best, errors
 
               def do_part(p):
@@ -2485,7 +2501,7 @@ jobs:
                           f"part{'s' if n > 1 else ''}; {done} of {n} read in full. Every character of the diff is in exactly one part.")
               o = {"verdict": verdict, "complete": complete, "gap": gap, "overview": overview, "scope": scope, "findings": findings,
                    "open": open_threads, "coverage": coverage}
-              report = redact(fit_report(o))
+              report = plain(redact(fit_report(o)))
               for f in findings:
                   say(f"finding [{f['severity']}] {chunks.clean(f['path'], 200)}:{f['line']} (part {f['part']}): " + chunks.clean(f["body"], 300))
               result = {"verdict": verdict, "blockers": blockers, "majors": majors, "findings": total}
@@ -2547,7 +2563,6 @@ jobs:
               if payload is not None and a.comments:
                   with open(a.comments, "w", encoding="utf-8") as f:
                       f.write(redact(json.dumps(payload)))
-              api_review.set_output("structured_output", out)
               return finish("success", None, 0)
 
 

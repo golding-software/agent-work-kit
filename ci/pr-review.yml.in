@@ -94,7 +94,7 @@ on:
         type: string
         default: '30'
       timeout-minutes:
-        description: How long the whole job may take, in minutes. The first review may use 60% of what is left when it starts, the second review the rest minus four minutes; parts that do not fit in the time are named in the report and the review is then incomplete, never approved. Below about 20 there is no time for a diff of more than one part
+        description: How long the whole job may take, in minutes. The first review may use 60% of what is left when it starts, the second review the rest minus four minutes; parts that do not fit in the time are named in the report and the review is then incomplete, never approved. Keep it at 20 or more: with under about 12 minutes left when the first review starts, a diff of more than one part gets no review
         type: number
         default: 90
       trivial-push-lines:

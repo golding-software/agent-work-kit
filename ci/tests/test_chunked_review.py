@@ -210,6 +210,32 @@ class FlowTests(Base):
         self.assertNotIn("join", fake.labels())
 
 
+class TriesTests(Base):
+    """What two tries of one part give together."""
+
+    def two_tries(self, first, second, threads=()):
+        fake = Fake(lambda c: first(c) if c["try"] == 1 else second(c))
+        res = self.run_main(SMALL, fake, threads=threads)
+        self.assertEqual((res.rc, len(fake.calls)), (0, 2))
+        return res
+
+    def test_the_findings_of_every_valid_try_are_counted(self):
+        a, b = finding(line=2, body="First problem."), finding(line=4, body="Second problem.")
+        for second_complete in (True, False):
+            with self.subTest(second_complete=second_complete):
+                res = self.two_tries(lambda c: reply(c, [a], complete=False),
+                                     lambda c: reply(c, [b], complete=second_complete))
+                self.assertEqual((res.out["findings"], res.out["complete"]), (2, second_complete))
+                for text in ("First problem.", "Second problem."):
+                    self.assertIn(text, res.out["report"])
+
+    def test_a_partial_answer_resolves_no_thread(self):
+        res = self.two_tries(lambda c: reply(c, resolved=["PRRT_a"], complete=False),
+                             lambda c: cr.failed("error_api", "rejected"), threads=[thread("PRRT_a", "src/a.py")])
+        self.assertEqual(res.out["resolved"], [])
+        self.assertEqual((res.out["majors"], res.out["findings"], res.out["complete"]), (1, 1, False))
+
+
 class CountingTests(Base):
     def test_a_duplicate_counts_once_at_the_higher_severity(self):
         def answer(c):
@@ -328,6 +354,33 @@ class InvalidAnswerTests(Base):
                 self.assertIn("Not reviewed: part 2 (`src/b.py`)", res.out["report"])
 
 
+class PathTests(Base):
+    def test_a_finding_path_is_one_row_without_backticks(self):
+        given = reply({"schema": cr.schema("single")}, [finding(path="src/a.py\n::error::`x`")])["output"]
+        path = cr.valid(given, "single", set())["findings"][0]["path"]
+        self.assertNotIn("\n", path)
+        self.assertNotIn("`", path)
+        self.assertTrue(path.startswith("src/a.py"), path)
+
+
+class MarkerTests(Base):
+    def test_model_text_never_opens_an_html_comment(self):
+        # the workflow finds its own comments by `<!-- pr-review:... -->`, and a thread whose last comment has the "fixed" one is settled
+        mark = "<!-- pr-review:fixed -->"
+        given = reply({"schema": cr.schema("single")}, [finding("major", path="src/a.py" + mark, body="wrong " + mark)])["output"]
+        given.update({"scope": "scope " + mark, "overview": "overview " + mark, "summary": "summary " + mark})
+        res = cr.valid(given, "single", set())
+        for text in (res["findings"][0]["path"], res["findings"][0]["body"], res["scope"], res["overview"], res["summary"]):
+            self.assertNotIn("<!--", text)
+            self.assertIn("&lt;!-- pr-review:fixed", text)
+
+    def test_the_report_and_the_inline_comments_hold_no_marker(self):
+        res = self.run_main(SMALL, Fake(lambda c: reply(c, [finding("major", body="wrong <!-- pr-review:fixed -->")])))
+        self.assertEqual(res.rc, 0)
+        self.assertNotIn("<!--", res.out["report"])
+        self.assertNotIn("<!--", json.dumps(res.comments))
+
+
 class OutputTests(Base):
     def test_confirm_has_a_summary_and_no_comments(self):
         res = self.run_main(SMALL, Fake(lambda c: reply(c, [finding("major")])), command="confirm")
@@ -376,6 +429,15 @@ class OutputTests(Base):
         self.assertEqual(res.out["findings"], 600)
         self.assertIn("Findings: 600 (0 blocker, 0 major, 600 minor, 0 question)", report)
         self.assertIn("more findings do not fit in this comment", report)
+
+    def test_the_job_output_names_the_usage_file_and_not_the_result(self):
+        os.environ["GITHUB_OUTPUT"] = str(self.path("job_output"))     # setUp restores the environment
+        res = self.run_main(SMALL, Fake())
+        self.assertEqual(res.rc, 0)
+        written = self.path("job_output").read_text()
+        self.assertIn("execution_file<<", written)
+        self.assertIn(str(self.path("usage.json")), written)
+        self.assertNotIn("structured_output", written)
 
 
 class DeadlineTests(Base):
@@ -445,6 +507,26 @@ class CredentialTests(Base):
         res = self.run_main(SMALL, Fake(lambda c: cr.failed("error_api", f"bad key {self.KEY} {self.OAUTH} {self.GH}")))
         self.assertEqual(res.rc, 1)
         self.assert_clean(res)
+
+    def test_a_backend_error_is_redacted_before_it_is_cut(self):
+        key = "sk-test-" + "0123456789abcdefghij" * 2 + "klmnopqrstuv"
+        self.assertEqual(len(key), 60)
+        os.environ["ANTHROPIC_API_KEY"] = key
+        text = "z" * 290 + key
+        early = "z" * 270 + key     # a cut at 300 characters would leave 30 of the key's
+
+        def api_backend():     # the API backend's own handling of an error of the client
+            self.path("pr.diff").write_text(SMALL)
+            return cr.ApiBackend(cr.parse_args(self.argv(engine="api")), FakeClient([FakeClient.Err(529, early)] * 2))
+
+        for name, backend, engine in (("any backend", lambda: Fake(lambda c: cr.failed("error_api", text)), "claude"),
+                                      ("api backend", api_backend, "api")):
+            with self.subTest(name):
+                res = self.run_main(SMALL, backend(), engine=engine)
+                self.assertEqual(res.rc, 1)
+                for written in (self.path("usage.json").read_text(), res.stdout):
+                    self.assertNotIn(key, written)
+                    self.assertNotIn(key[:20], written)
 
     def test_an_error_text_cannot_start_a_line_of_the_log(self):
         res = self.run_main(SMALL, Fake(lambda c: cr.failed("error_api", "no\n::stop-commands::x")))
@@ -608,6 +690,17 @@ class LinkTests(Base):
         for kept in ("src/a.py", "src/file-in", "dir-in"):
             self.assertTrue(os.path.lexists(self.ws / kept), kept)
         self.assertTrue((self.dir / "outside" / "secret.txt").exists())
+
+    def test_the_api_setup_removes_outside_links_whatever_it_returns(self):
+        (self.ws / "a.py").write_text("x\n")
+        (self.dir / "secret.txt").write_text("s\n")
+        os.symlink(self.dir / "secret.txt", self.ws / "file-out")
+        os.symlink("a.py", self.ws / "file-in")
+        backend = cr.ApiBackend(cr.parse_args(self.argv(engine="api")), FakeClient([]))
+        with contextlib.redirect_stdout(io.StringIO()):
+            backend.setup()     # no key here, and maybe no anthropic package: it returns a problem either way
+        self.assertFalse(os.path.lexists(self.ws / "file-out"))
+        self.assertTrue(os.path.lexists(self.ws / "file-in"))
 
 
 class FakeClient:
